@@ -527,6 +527,25 @@ def make_icon(name, colors, tint=None):
             rad = 3.5 if i % 2 == 0 else 1.55
             pts.append(QPointF(9.0 + rad * math.cos(ang), 10.6 + rad * math.sin(ang)))
         painter.drawPolygon(QPolygonF(pts))
+    elif name == "folder_clean":
+        fill("icon", 1.5, 3.5, 6.5, 4.0, 1.5)
+        fill("icon", 1.5, 5.5, 15.0, 10.0, 2.2)
+        fill("icon_light", 2.5, 7.5, 13.0, 7.0, 1.6)
+        spark = QPainterPath()
+        spark.moveTo(12.6, 4.2)
+        spark.quadTo(12.75, 7.05, 15.5, 7.2)
+        spark.quadTo(12.75, 7.35, 12.6, 10.2)
+        spark.quadTo(12.45, 7.35, 9.7, 7.2)
+        spark.quadTo(12.45, 7.05, 12.6, 4.2)
+        solid("surface")
+        painter.drawPath(spark)
+        spark2 = QPainterPath()
+        spark2.moveTo(8.4, 9.4)
+        spark2.quadTo(8.5, 11.05, 10.1, 11.15)
+        spark2.quadTo(8.5, 11.25, 8.4, 12.9)
+        spark2.quadTo(8.3, 11.25, 6.7, 11.15)
+        spark2.quadTo(8.3, 11.05, 8.4, 9.4)
+        painter.drawPath(spark2)
     elif name in {"file", "hidden_file"}:
         base = "quiet" if name.startswith("hidden") else "icon_light"
         fill(base, 3.5, 2.0, 11.0, 14.0, 2.0)
@@ -2260,6 +2279,7 @@ class FileCleaner(QMainWindow):
         self._sidebar_brand_icon = None
         self._sidebar_brand_title = None
         self.duplicate_dialogs = []
+        self._dup_dirs_by_root: dict[Path, set[Path]] = {}
         self.cache_cleaner_dialog = None
         self.pending_select_name = None
         pins = sidebar_data.get("pins")
@@ -2441,7 +2461,7 @@ class FileCleaner(QMainWindow):
     def _build_icons(self):
         self._icon_cache = {}
         names = (
-            "folder", "hidden_folder", "file", "hidden_file",
+            "folder", "hidden_folder", "folder_clean", "file", "hidden_file",
             "link", "brand", *SIDEBAR_ICON_KEYS,
         )
         return {name: make_icon(name, self.colors) for name in dict.fromkeys(names)}
@@ -2858,7 +2878,14 @@ class FileCleaner(QMainWindow):
                 row.setData(0, self.NATIVE_ICON_ROLE, icon)
                 return icon
         icon_key = {"Folder": "folder", "Link": "link"}.get(item.kind, "file")
-        if item.hidden and icon_key != "link":
+        if item.kind == "Folder" and self.path is not None:
+            folder_path = self.path / item.name
+            if self._folder_has_no_duplicates(folder_path):
+                icon_key = "folder_clean"
+                row.setToolTip(0, "No duplicate files in this folder")
+            else:
+                row.setToolTip(0, "")
+        if item.hidden and icon_key not in {"link", "folder_clean"}:
             icon_key = f"hidden_{icon_key}"
         return self.icons[icon_key]
 
@@ -6550,6 +6577,38 @@ class FileCleaner(QMainWindow):
                 return
         dlg = DuplicatesDialog(target, self)
         self.duplicate_dialogs.append(dlg)
+
+    def record_duplicate_scan(self, folder_path, groups) -> None:
+        root = Path(os.path.abspath(folder_path))
+        keep: dict[Path, set[Path]] = {}
+        for existing, dirs in self._dup_dirs_by_root.items():
+            try:
+                existing.relative_to(root)
+                continue
+            except ValueError:
+                keep[existing] = dirs
+        dup_dirs: set[Path] = set()
+        for group in groups or ():
+            for entry in getattr(group, "entries", ()):
+                parent = Path(os.path.abspath(entry.path)).parent
+                while True:
+                    dup_dirs.add(parent)
+                    if parent == root or parent.parent == parent:
+                        break
+                    parent = parent.parent
+        keep[root] = dup_dirs
+        self._dup_dirs_by_root = keep
+        self._refresh_tree_icons_and_colors()
+
+    def _folder_has_no_duplicates(self, folder_path) -> bool:
+        folder = Path(os.path.abspath(folder_path))
+        for root, dup_dirs in self._dup_dirs_by_root.items():
+            try:
+                folder.relative_to(root)
+            except ValueError:
+                continue
+            return folder not in dup_dirs
+        return False
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()

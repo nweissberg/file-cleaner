@@ -1267,11 +1267,11 @@ class NotificationBellButton(QPushButton):
         icon = self.icon_provider(dnd=dnd, color=color) if callable(self.icon_provider) else None
         self.setIcon(icon if icon is not None else make_ui_icon("bell_off" if dnd else "bell", color, 15))
         if dnd:
-            self.setToolTip("Notifications (Do Not Disturb On) — Click to open Notification Center")
+            self.setToolTip("Notifications off — click to turn on, or when you have items")
         elif self._unread_count > 0:
             self.setToolTip(f"Notifications ({self._unread_count} unread) — Click to open Notification Center")
         else:
-            self.setToolTip("Notifications — Click to open Notification Center")
+            self.setToolTip("Notifications on — click to mute, or open the center when you have items")
         self.update()
 
     def paintEvent(self, event) -> None:
@@ -1520,7 +1520,7 @@ class NotificationCenterPopover(QFrame):
             nsview.addSubview_positioned_relativeTo_(effect, -1, None)  # NSWindowBelow
             self._glass_view = effect
             self._native_glass = True
-            self._glass_alpha = 72 if self.manager.dark_mode else 96
+            self._glass_alpha = 0
             self.update()
         except Exception:
             self._native_glass = False
@@ -1537,21 +1537,15 @@ class NotificationCenterPopover(QFrame):
         rect = QRectF(0.5, 0.5, max(1.0, self.width() - 1.0), max(1.0, self.height() - 1.0))
         path = QPainterPath()
         path.addRoundedRect(rect, self._corner_radius, self._corner_radius)
-        fill = QColor(self._glass_fill)
-        fill.setAlpha(self._glass_alpha)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(fill)
-        painter.drawPath(path)
         dark = self.manager.dark_mode
-        sheen = QColor(255, 255, 255, 52 if dark else 110)
-        painter.setBrush(sheen)
-        painter.drawRoundedRect(
-            QRectF(rect.x(), rect.y(), rect.width(), 28),
-            self._corner_radius,
-            self._corner_radius,
-        )
+        if self._glass_alpha > 0:
+            fill = QColor(self._glass_fill)
+            fill.setAlpha(self._glass_alpha)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawPath(path)
         rim = QColor(self._glass_border)
-        rim.setAlpha(140 if dark else 160)
+        rim.setAlpha(90 if dark else 120)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(rim, 1.0))
         painter.drawPath(path)
@@ -1564,7 +1558,7 @@ class NotificationCenterPopover(QFrame):
         self._glass_fill = QColor(c["surface"])
         self._glass_border = QColor(c["line"])
         if self._native_glass:
-            self._glass_alpha = 72 if dark else 96
+            self._glass_alpha = 0
         else:
             self._glass_alpha = 246 if dark else 250
         self.setStyleSheet(f"""
@@ -2391,6 +2385,9 @@ class NotificationCenterManager(QObject):
     def toggle_popover(self, anchor: QWidget | None = None) -> None:
         if self._popover is not None and self._popover.isVisible():
             self._popover.hide()
+            return
+        if not self.history:
+            self.toggle_alert_mode()
             return
         self.show_popover(anchor=anchor)
 

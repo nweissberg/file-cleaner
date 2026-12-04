@@ -1218,6 +1218,9 @@ class DuplicatesDialog(QDialog):
 
             self.groups = complete.groups
             self.groups_by_hash = {g.sha256: g for g in self.groups}
+            record = getattr(self.browser, "record_duplicate_scan", None)
+            if callable(record):
+                record(self.folder_path, self.groups)
             self._update_summary()
             self._render_tree()
 
