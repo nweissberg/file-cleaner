@@ -916,8 +916,9 @@ class DuplicatesDialog(QDialog):
         self.open_folder_btn = self._make_btn("Show in File Cleaner", self.show_in_browser, icon_name="folder")
         self.reveal_btn = self._make_btn("Reveal in Finder", self.reveal_selection, icon_name="finder")
         self.trash_btn = self._make_btn("Move to Trash", self.trash_selection, role="danger", icon_name="trash")
+        self.delete_btn = self._make_btn("Delete Permanently", self.permanently_delete_selection, role="danger", icon_name="close")
 
-        for btn in (self.preview_btn, self.open_folder_btn, self.reveal_btn, self.trash_btn):
+        for btn in (self.preview_btn, self.open_folder_btn, self.reveal_btn, self.trash_btn, self.delete_btn):
             btn.setEnabled(False)
 
         footer.addWidget(self.status_label, 1)
@@ -925,11 +926,12 @@ class DuplicatesDialog(QDialog):
         footer.addWidget(self.open_folder_btn)
         footer.addWidget(self.reveal_btn)
         footer.addWidget(self.trash_btn)
+        footer.addWidget(self.delete_btn)
         root.addWidget(footer_bar)
         self._bar_controllers.append(
             ResponsiveBarController(
                 footer_bar,
-                [self.preview_btn, self.open_folder_btn, self.reveal_btn, self.trash_btn],
+                [self.preview_btn, self.open_folder_btn, self.reveal_btn, self.trash_btn, self.delete_btn],
                 reserve_width=160,
                 spacing=6,
                 margins=0,
@@ -1592,6 +1594,7 @@ class DuplicatesDialog(QDialog):
             self.preview_btn.setEnabled(False)
             self.open_folder_btn.setEnabled(False)
             self.trash_btn.setEnabled(True)
+            self.delete_btn.setEnabled(True)
             kept_word = "newest" if self._keep_policy() == "newest" else "oldest"
             self.status_label.setText(
                 f"{cnt:,} duplicate files queued (lazy batch mode — {kept_word} copy kept in each group)  ·  {format_size(sel_bytes)}"
@@ -1610,7 +1613,9 @@ class DuplicatesDialog(QDialog):
         self.preview_btn.setEnabled(len(any_paths) >= 1)
         self.open_folder_btn.setEnabled(len(any_paths) == 1 or (len(file_items) == 1))
         # Only allow Move to Trash when specific file copies are selected (never accidentally on collapsed group headers).
-        self.trash_btn.setEnabled(bool(file_items))
+        can_delete = bool(file_items)
+        self.trash_btn.setEnabled(can_delete)
+        self.delete_btn.setEnabled(can_delete)
 
         if file_items:
             sel_bytes = sum(int(it.data(0, ROLE_SIZE_BYTES) or 0) for it in file_items)
@@ -1734,6 +1739,20 @@ class DuplicatesDialog(QDialog):
             if not file_items:
                 return
             paths = [Path(it.data(0, ROLE_FILE_PATH)) for it in file_items if it.data(0, ROLE_FILE_PATH)]
+            fully_selected = self._count_fully_selected_groups(file_items)
+            if fully_selected:
+                reply = QMessageBox.warning(
+                    self,
+                    "All Copies Selected",
+                    f"You selected every copy in {fully_selected} duplicate "
+                    f"{'group' if fully_selected == 1 else 'groups'}.\n\n"
+                    "Permanently deleting all of them will leave no copy of that file. This cannot be undone. "
+                    "Do you still want to continue?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
         if not paths:
             return
 

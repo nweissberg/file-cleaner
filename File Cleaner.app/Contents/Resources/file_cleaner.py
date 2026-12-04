@@ -2638,7 +2638,9 @@ class FileCleaner(QMainWindow):
                 font-size: 12px;
             }}
             QPushButton[role="tool"][iconOnly="true"] {{
-                padding: 5px 6px;
+                padding: 0px;
+                min-width: 32px;
+                min-height: 32px;
             }}
             QPushButton[role="tool"]:hover {{
                 background: {c["button_hover"]};
@@ -2816,6 +2818,7 @@ class FileCleaner(QMainWindow):
         self._responsive_buttons = alive
         if getattr(self, "filter_entry", None) is not None and hasattr(self.filter_entry, "refresh_icon"):
             self.filter_entry.refresh_icon(c["text"], c["muted"])
+        self._apply_toolbar_icons()
         sb_alive = []
         for btn in self._sidebar_responsive_buttons:
             try:
@@ -3029,61 +3032,60 @@ class FileCleaner(QMainWindow):
         nav_layout = QHBoxLayout(nav_bar)
         nav_layout.setContentsMargins(0, 0, 0, 0)
         nav_layout.setSpacing(6)
-        self.back_button = self._make_tool_button("", lambda: self.go_history(-1), 32, icon_name="back", tooltip="Back (⌘[)")
-        self.forward_button = self._make_tool_button("", lambda: self.go_history(1), 32, icon_name="forward", tooltip="Forward (⌘])")
-        self.up_button = self._make_tool_button("", self.go_up, 32, icon_name="up", tooltip="Enclosing Folder (⌘↑)")
+        nav_btn = 32
+        self.back_button = self._make_tool_button("", lambda: self.go_history(-1), nav_btn, icon_name="back", tooltip="Back (⌘[)")
+        self.forward_button = self._make_tool_button("", lambda: self.go_history(1), nav_btn, icon_name="forward", tooltip="Forward (⌘])")
+        self.up_button = self._make_tool_button("", self.go_up, nav_btn, icon_name="up", tooltip="Enclosing Folder (⌘↑)")
+        self.home_button = self._make_tool_button(
+            "",
+            lambda: self.navigate(self.home),
+            nav_btn,
+            icon_name="home",
+            tooltip="Home",
+        )
+        self.home_button.setAccessibleName("Home")
         self.path_entry = QLineEdit(nav_bar)
         self.path_entry.setMinimumWidth(64)
+        self.path_entry.setFixedHeight(nav_btn)
         self.path_entry.returnPressed.connect(self.navigate_from_entry)
         self.filter_entry = CollapsibleFilterInput(
             nav_bar,
             placeholder="Filter by name",
             tooltip="Filter by name (⌘F)",
-            button_size=(32, 30),
+            button_size=(nav_btn, nav_btn),
             min_expanded_width=110,
             button_role="tool",
             icon_size=14,
         )
+        self.filter_entry.setFixedHeight(nav_btn)
+        self.filter_entry.line_edit.setFixedHeight(nav_btn)
         self.filter_entry.textChanged.connect(self.filter_changed)
-        self.trash_button = self._make_tool_button(
-            "",
-            lambda: self.trash_selection(confirm=False),
-            32,
-            icon_name="trash",
-            role="danger",
-            tooltip="Move selected items to Trash. Shift+Delete permanently deletes after PIN. Right-click for more options.",
-        )
-        self.trash_button.setAccessibleName("Move to Trash")
-        self.trash_button.setEnabled(False)
-        trash_menu = QMenu(self.trash_button)
-        trash_menu.addAction("Move to Trash", self.trash_selection)
-        self.permanent_delete_action = trash_menu.addAction("Delete Permanently…", self.permanently_delete_selection)
+        self.permanent_delete_action = QAction("Delete Permanently…", self)
+        self.permanent_delete_action.triggered.connect(self.permanently_delete_selection)
         self.permanent_delete_progress = None
-        self.trash_button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.trash_button.customContextMenuRequested.connect(
-            lambda _pos: trash_menu.popup(
-                self.trash_button.mapToGlobal(QPoint(0, self.trash_button.height()))
-            )
-        )
         self.scan_button = self._make_tool_button(
-            "", self.scan_or_stop, 32, icon_name="refresh", tooltip="Refresh folder (⌘R)"
+            "", self.scan_or_stop, nav_btn, icon_name="refresh", tooltip="Refresh folder (⌘R)"
         )
         self.scan_button.setAccessibleName("Refresh folder")
         self.notifications_button = NotificationBellButton(nav_bar)
         self.notifications_button.setProperty("role", "tool")
         self.notifications_button.setProperty("iconOnly", True)
+        self.notifications_button.setFixedSize(nav_btn, nav_btn)
         self.notifications_button.clicked.connect(lambda: self.notifications.toggle_popover(self.notifications_button))
         self.notifications.attach_bell_button(self.notifications_button)
 
         for button in (
-            self.back_button, self.forward_button, self.up_button, self.trash_button, self.scan_button
+            self.back_button, self.forward_button, self.up_button, self.home_button, self.scan_button
         ):
             button.set_bar_icon_only(True)
+            button.setFixedSize(nav_btn, nav_btn)
+        self._bind_toolbar_icon_menus()
+        self._apply_toolbar_icons()
         nav_layout.addWidget(self.back_button)
         nav_layout.addWidget(self.forward_button)
         nav_layout.addWidget(self.up_button)
+        nav_layout.addWidget(self.home_button)
         nav_layout.addWidget(self.filter_entry)
-        nav_layout.addWidget(self.trash_button)
         nav_layout.addWidget(self.path_entry, 1)
         nav_layout.addWidget(self.scan_button)
         nav_layout.addWidget(self.notifications_button)
@@ -3839,6 +3841,7 @@ class FileCleaner(QMainWindow):
         self.pins = pins
         self.sidebar_custom_icons = dict(next_custom)
         self.render_sidebar()
+        self._apply_toolbar_icons()
         self._sync_file_tab_bar()
         self.publish_ui_state()
 
@@ -4419,6 +4422,70 @@ class FileCleaner(QMainWindow):
         menu.addAction("Customize Icon & Color…", lambda: self._customize_sidebar_icon(key, title, default_icon, detail))
         if key in self.sidebar_custom_icons:
             menu.addAction("Reset Icon to Default", lambda: self._reset_sidebar_icon(key))
+
+    def _toolbar_icon_specs(self):
+        return (
+            ("toolbar:back", "Back", "back", self.back_button, "back"),
+            ("toolbar:forward", "Forward", "forward", self.forward_button, "forward"),
+            ("toolbar:up", "Enclosing Folder", "up", self.up_button, "up"),
+            ("toolbar:home", "Home", "home", self.home_button, "home"),
+            ("toolbar:filter", "Filter", "search", self.filter_entry, "search"),
+            ("toolbar:refresh", "Refresh", "refresh", self.scan_button, "refresh"),
+            ("toolbar:notifications", "Notifications", "bell", self.notifications_button, "bell"),
+        )
+
+    def _toolbar_button_icon(self, key: str, default_icon: str, *, ui_name: str, size: int = 16):
+        custom = self.sidebar_custom_icons.get(key, {})
+        icon_key = custom.get("icon", default_icon)
+        tint = custom.get("color")
+        if icon_key in SIDEBAR_ICON_KEYS:
+            fallback = default_icon if default_icon in SIDEBAR_ICON_KEYS else icon_key
+            return self._sidebar_icon_for_entry(key, fallback)
+        return make_ui_icon(ui_name, tint or self.colors["text"], size)
+
+    def _apply_toolbar_icons(self):
+        if not getattr(self, "back_button", None):
+            return
+        c = self.colors
+        for key, _title, default_icon, widget, ui_name in self._toolbar_icon_specs():
+            if widget is self.scan_button and getattr(self.scan_button, "_icon_name", "") == "stop":
+                continue
+            icon = self._toolbar_button_icon(key, default_icon, ui_name=ui_name, size=16)
+            if widget is self.filter_entry:
+                muted = self.sidebar_custom_icons.get(key, {}).get("color") or c["muted"]
+                self.filter_entry.refresh_icon(c["text"], muted, icon=icon, leading_icon=icon)
+            elif widget is self.notifications_button:
+                if callable(getattr(widget, "icon_provider", None)):
+                    self.notifications._sync_bell_button()
+                else:
+                    widget.setIcon(icon)
+            else:
+                widget.setIcon(icon)
+
+    def _bind_toolbar_icon_menus(self):
+        def bind(widget, key, title, default_icon):
+            target = widget.button if widget is self.filter_entry else widget
+            target.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+
+            def show_menu(pos, w=target, k=key, t=title, d=default_icon):
+                menu = QMenu(self)
+                self._add_sidebar_icon_actions(menu, k, t, d)
+                menu.exec(w.mapToGlobal(pos))
+                menu.deleteLater()
+
+            target.customContextMenuRequested.connect(show_menu)
+
+        for key, title, default_icon, widget, _ui in self._toolbar_icon_specs():
+            bind(widget, key, title, default_icon)
+
+        def notification_icon(dnd=False, color="#FFFFFF"):
+            key = "toolbar:notifications"
+            custom = self.sidebar_custom_icons.get(key, {})
+            if dnd and "icon" not in custom:
+                return make_ui_icon("bell_off", custom.get("color") or color, 16)
+            return self._toolbar_button_icon(key, "bell", ui_name="bell", size=16)
+
+        self.notifications_button.icon_provider = notification_icon
 
     def sidebar_folder_menu(self, global_pos: QPoint, path: Path, is_pin: bool = False):
         menu = QMenu(self)
@@ -5757,6 +5824,7 @@ class FileCleaner(QMainWindow):
         if self.storage is not None:
             self.storage.update_path(self.path)
         self.scan_button.set_icon_name("stop", self.colors["text"])
+        self._apply_toolbar_icons()
         self.scan_button.setToolTip("Stop scan")
         self.scan_button.setAccessibleName("Stop scan")
         if not self.scan_timer.isActive():
@@ -5780,6 +5848,7 @@ class FileCleaner(QMainWindow):
         self.active_scan = None
         self.scan_timer.stop()
         self.scan_button.set_icon_name("refresh", self.colors["text"])
+        self._apply_toolbar_icons()
         self.scan_button.setToolTip("Refresh folder (⌘R)")
         self.scan_button.setAccessibleName("Refresh folder")
         if self.sort_column in {"size", "scan"}:
@@ -5983,7 +6052,6 @@ class FileCleaner(QMainWindow):
         shown = self.tree.topLevelItemCount()
         selected_items = self.selected_items()
         selected = len(selected_items)
-        self.trash_button.setEnabled(selected > 0)
         self.permanent_delete_action.setEnabled(selected > 0 and self.permanent_delete_progress is None)
         if not self.items and self.active_scan and not self.list_error:
             self.status_label.setText("Reading folder…")

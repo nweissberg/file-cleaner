@@ -314,6 +314,8 @@ class FloatingPiPWindow(QFrame):
         self._title_text = title
 
         self._mini_mode = False
+        self._maximized = False
+        self._restore_geom: QRect | None = None
         self._expanded_size = (self._default_w, self._default_h)
         self._unsnapped_size: QSize | None = None
         self._snap_preview: _PiPSnapPreview | None = None
@@ -398,6 +400,15 @@ class FloatingPiPWindow(QFrame):
         self.controls.hide()
         h_row.addWidget(self.controls)
 
+        self.max_btn = self._make_bar_btn(
+            "",
+            "Fill the screen",
+            self.header,
+            self.toggle_maximize,
+        )
+        self.max_btn.setIconSize(QSize(13, 13))
+        h_row.addWidget(self.max_btn)
+
         self.more_btn = self._make_bar_btn("⋯", "Show or hide Picture-in-Picture controls", self.header)
         self.more_btn.setCheckable(True)
         self.more_btn.toggled.connect(self._on_more_toggled)
@@ -479,6 +490,8 @@ class FloatingPiPWindow(QFrame):
     def window_state(self) -> dict:
         """Serialize geometry, collapse state, and controls toggle for session persistence."""
         geom = self.geometry()
+        if self._maximized and self._restore_geom is not None:
+            geom = QRect(self._restore_geom)
         if self._mini_mode:
             exp_w, exp_h = self._expanded_size
         else:
@@ -493,7 +506,13 @@ class FloatingPiPWindow(QFrame):
             "expanded_h": int(exp_h),
             "mini": bool(self._mini_mode),
             "controls_open": bool(self.more_btn.isChecked()),
+            "maximized": bool(self._maximized),
         }
+        if self._restore_geom is not None:
+            state["restore_x"] = int(self._restore_geom.x())
+            state["restore_y"] = int(self._restore_geom.y())
+            state["restore_w"] = int(self._restore_geom.width())
+            state["restore_h"] = int(self._restore_geom.height())
         if self._unsnapped_size is not None:
             state["floating_w"] = self._unsnapped_size.width()
             state["floating_h"] = self._unsnapped_size.height()
@@ -536,6 +555,16 @@ class FloatingPiPWindow(QFrame):
         if type(free_w) is int and type(free_h) is int:
             self._unsnapped_size = QSize(max(self._min_w, free_w), max(self._min_h, free_h))
         self.clamp_to_screen()
+        if state.get("maximized") is True and not self._mini_mode:
+            rx, ry, rw, rh = state.get("restore_x"), state.get("restore_y"), state.get("restore_w"), state.get("restore_h")
+            if all(type(v) is int for v in (rx, ry, rw, rh)):
+                self._restore_geom = QRect(rx, ry, rw, rh)
+            else:
+                self._restore_geom = QRect(x, y, exp_w, exp_h)
+            self._maximized = False
+            self.toggle_maximize()
+        else:
+            self._update_maximize_btn()
         return True
 
     def apply_theme(self) -> None:
@@ -608,6 +637,7 @@ class FloatingPiPWindow(QFrame):
             }}
         """)
         self.refresh_icon()
+        self._update_maximize_btn()
         alive_extra: list[tuple[QPushButton, str, bool]] = []
         for btn, icon_name, danger in self._extra_icon_buttons:
             try:
@@ -665,7 +695,44 @@ class FloatingPiPWindow(QFrame):
             widget.setMaximumSize(16777215, 16777215)
         return widget
 
+    def _update_maximize_btn(self) -> None:
+        btn = getattr(self, "max_btn", None)
+        if btn is None:
+            return
+        color = self.app.colors["text"]
+        if self._maximized:
+            btn.setIcon(make_ui_icon("pip_dock", color, size=13))
+            btn.setToolTip("Restore window size")
+            btn.setAccessibleName("Restore window size")
+        else:
+            btn.setIcon(make_ui_icon("expand", color, size=13))
+            btn.setToolTip("Fill the screen")
+            btn.setAccessibleName("Fill the screen")
+
+    def toggle_maximize(self) -> None:
+        if self._mini_mode:
+            self.toggle_mini_mode()
+        if self._maximized:
+            self._maximized = False
+            geom = self._restore_geom
+            self._restore_geom = None
+            if geom is not None and geom.isValid():
+                self.setGeometry(geom)
+            self.clamp_to_screen()
+        else:
+            current = self.geometry()
+            self._restore_geom = QRect(current)
+            self._maximized = True
+            screen = QGuiApplication.screenAt(current.center()) or QApplication.primaryScreen()
+            if screen is not None:
+                self.setGeometry(screen.geometry())
+        self._update_maximize_btn()
+        self.raise_()
+        self._notify_state_changed()
+
     def toggle_mini_mode(self) -> None:
+        if self._maximized:
+            self.toggle_maximize()
         self._mini_mode = not self._mini_mode
         self.header.setProperty("mini", "true" if self._mini_mode else "false")
         self.header.style().unpolish(self.header)
@@ -731,7 +798,8 @@ class FloatingPiPWindow(QFrame):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         outline = QPainterPath()
-        outline.addRoundedRect(QRectF(self.rect()), _CORNER_RADIUS, _CORNER_RADIUS)
+        radius = 0 if self._maximized else _CORNER_RADIUS
+        outline.addRoundedRect(QRectF(self.rect()), radius, radius)
         self.setMask(QRegion(outline.toFillPolygon().toPolygon()))
 
     def _screen_rect_for(self, point: QPoint | None = None) -> QRect:
@@ -1034,7 +1102,7 @@ class FloatingPiPWindow(QFrame):
         return super().eventFilter(obj, event)
 
     def _hit_resize_edges(self, pos: QPoint) -> int:
-        if self._mini_mode:
+        if self._mini_mode or self._maximized:
             return 0
         m = _RESIZE_MARGIN
         r = self.rect()

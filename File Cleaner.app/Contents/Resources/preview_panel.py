@@ -4116,6 +4116,14 @@ class PreviewPanel(QFrame):
             tooltip="Pop out Preview into Picture in Picture",
         )
         h_layout.addWidget(self.pip_btn)
+        self.max_btn = self._make_btn(
+            "",
+            self._maximize_preview_clicked,
+            fixed_width=28,
+            icon_name="expand",
+            tooltip="Fill the screen",
+        )
+        h_layout.addWidget(self.max_btn)
         root.addWidget(header)
 
         header.installEventFilter(self)
@@ -4124,8 +4132,8 @@ class PreviewPanel(QFrame):
             ResponsiveBarController(
                 header,
                 header_responsive,
-                static_widgets=[self.nav_back_btn, self.nav_forward_btn, self.pip_btn],
-                reserve_width=85,
+                static_widgets=[self.nav_back_btn, self.nav_forward_btn, self.pip_btn, self.max_btn],
+                reserve_width=113,
                 spacing=6,
                 margins=24,
                 mode="progressive",
@@ -4903,6 +4911,19 @@ class PreviewPanel(QFrame):
     def _toggle_pip_clicked(self) -> None:
         if hasattr(self.app, "toggle_preview_pip"):
             self.app.toggle_preview_pip()
+
+    def _maximize_preview_clicked(self) -> None:
+        if self.in_pip:
+            win = self._pip_window
+            if win is not None and hasattr(win, "toggle_maximize"):
+                win.toggle_maximize()
+            return
+        enter = getattr(self.app, "enter_preview_pip", None)
+        if not callable(enter):
+            return
+        pip = enter()
+        if pip is not None and hasattr(pip, "toggle_maximize"):
+            QTimer.singleShot(0, pip.toggle_maximize)
 
     def set_pip_mode(self, in_pip: bool, pip_window=None) -> None:
         self.in_pip = bool(in_pip)

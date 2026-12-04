@@ -396,6 +396,12 @@ def make_ui_icon(name: str, color: str | QColor, size: int = 15) -> QIcon:
         painter.drawLine(QPointF(2.6, 8.0), QPointF(13.4, 8.0))
         painter.drawLine(QPointF(2.6, 11.6), QPointF(13.4, 11.6))
 
+    elif name == "more" or name == "dots_vertical":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qcolor)
+        for cy in (3.6, 8.0, 12.4):
+            painter.drawEllipse(QRectF(6.9, cy - 1.1, 2.2, 2.2))
+
     else:
         painter.drawEllipse(QRectF(4.5, 4.5, 7.0, 7.0))
 
@@ -897,10 +903,23 @@ class CollapsibleFilterInput(QWidget):
             QTimer.singleShot(0, self.collapse_if_unused)
         return super().eventFilter(obj, event)
 
-    def refresh_icon(self, text_color: str | QColor, muted_color: str | QColor | None = None) -> None:
-        self.button.setIcon(make_ui_icon("search", text_color, self._icon_size))
-        lead_col = muted_color if muted_color is not None else text_color
-        self._leading_action.setIcon(make_ui_icon("search", lead_col, max(12, self._icon_size - 1)))
+    def refresh_icon(
+        self,
+        text_color: str | QColor,
+        muted_color: str | QColor | None = None,
+        *,
+        icon: QIcon | None = None,
+        leading_icon: QIcon | None = None,
+    ) -> None:
+        if icon is not None:
+            self.button.setIcon(icon)
+        else:
+            self.button.setIcon(make_ui_icon("search", text_color, self._icon_size))
+        if leading_icon is not None:
+            self._leading_action.setIcon(leading_icon)
+        else:
+            lead_col = muted_color if muted_color is not None else text_color
+            self._leading_action.setIcon(make_ui_icon("search", lead_col, max(12, self._icon_size - 1)))
 
     # QLineEdit-compatible convenience API
     def text(self) -> str:

@@ -1258,11 +1258,13 @@ class NotificationBellButton(QPushButton):
         self.setFixedSize(30, 28)
         self.setIconSize(QSize(15, 15))
         self.setAccessibleName("Notifications")
+        self.icon_provider = None
 
     def set_state(self, *, unread: int, dnd: bool, color: str) -> None:
         self._unread_count = max(0, int(unread))
         self._dnd = bool(dnd)
-        self.setIcon(make_ui_icon("bell_off" if dnd else "bell", color, 15))
+        icon = self.icon_provider(dnd=dnd, color=color) if callable(self.icon_provider) else None
+        self.setIcon(icon if icon is not None else make_ui_icon("bell_off" if dnd else "bell", color, 15))
         if dnd:
             self.setToolTip("Notifications (Do Not Disturb On) — Click to open Notification Center")
         elif self._unread_count > 0:
