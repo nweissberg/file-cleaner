@@ -35,6 +35,7 @@ from PySide6.QtGui import (
     QColor,
     QCursor,
     QDrag,
+    QFont,
     QGuiApplication,
     QIcon,
     QKeySequence,
@@ -248,6 +249,49 @@ class TearOffDragSession:
                 pass
 
 
+class _TrafficLightButton(QPushButton):
+    """macOS-style circular window control (close / minimize / zoom)."""
+
+    def __init__(self, fill: str, glyph: str, tooltip: str, parent: QWidget, slot) -> None:
+        super().__init__("", parent)
+        self._fill = QColor(fill)
+        self._glyph = glyph
+        self.setFixedSize(14, 14)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setToolTip(tooltip)
+        self.setAccessibleName(tooltip)
+        self.setFlat(True)
+        if slot is not None:
+            self.clicked.connect(slot)
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        fill = QColor(self._fill)
+        if self.underMouse() or self.isDown():
+            fill = fill.lighter(112)
+        painter.setPen(QPen(fill.darker(118), 0.8))
+        painter.setBrush(fill)
+        painter.drawEllipse(QRectF(0.6, 0.6, 12.8, 12.8))
+        if self.underMouse() or self.isDown():
+            painter.setPen(QPen(QColor(60, 60, 60, 200), 1.2))
+            font = QFont()
+            font.setPixelSize(8)
+            font.setWeight(QFont.Weight.Bold)
+            painter.setFont(font)
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._glyph)
+        painter.end()
+
+
 class FloatingPiPWindow(QFrame):
     """Standalone frameless, always-on-top Picture-in-Picture window for any QWidget."""
 
@@ -373,7 +417,26 @@ class FloatingPiPWindow(QFrame):
 
         h_row = QHBoxLayout(self.header)
         h_row.setContentsMargins(8, 3, 5, 3)
-        h_row.setSpacing(3)
+        h_row.setSpacing(6)
+
+        lights = QWidget(self.header)
+        lights.setCursor(Qt.CursorShape.ArrowCursor)
+        lights_row = QHBoxLayout(lights)
+        lights_row.setContentsMargins(0, 0, 2, 0)
+        lights_row.setSpacing(6)
+        self.close_btn = _TrafficLightButton(
+            "#FF5F57", "×", self._close_tooltip, lights, self._trigger_close_pip
+        )
+        self.mini_btn = _TrafficLightButton(
+            "#FEBC2E", "−", self._mini_tooltip, lights, self.toggle_mini_mode
+        )
+        self.max_btn = _TrafficLightButton(
+            "#28C840", "+", "Fill the screen", lights, self.toggle_maximize
+        )
+        lights_row.addWidget(self.close_btn)
+        lights_row.addWidget(self.mini_btn)
+        lights_row.addWidget(self.max_btn)
+        h_row.addWidget(lights)
 
         self.site_icon_lbl = QLabel(self.header)
         self.site_icon_lbl.setFixedSize(16, 16)
@@ -400,15 +463,6 @@ class FloatingPiPWindow(QFrame):
         self.controls.hide()
         h_row.addWidget(self.controls)
 
-        self.max_btn = self._make_bar_btn(
-            "",
-            "Fill the screen",
-            self.header,
-            self.toggle_maximize,
-        )
-        self.max_btn.setIconSize(QSize(13, 13))
-        h_row.addWidget(self.max_btn)
-
         self.more_btn = self._make_bar_btn("⋯", "Show or hide Picture-in-Picture controls", self.header)
         self.more_btn.setCheckable(True)
         self.more_btn.toggled.connect(self._on_more_toggled)
@@ -416,28 +470,13 @@ class FloatingPiPWindow(QFrame):
 
         self._build_extra_controls(self.controls, self.controls_row)
 
-        self.mini_btn = self._make_bar_btn(
-            "▬",
-            self._mini_tooltip,
-            self.controls,
-            self.toggle_mini_mode,
-        )
         self.dock_btn = self._make_bar_btn(
             "↖",
             self._dock_tooltip,
             self.controls,
             self._trigger_dock_back,
         )
-        self.close_btn = self._make_bar_btn(
-            "×",
-            self._close_tooltip,
-            self.controls,
-            self._trigger_close_pip,
-        )
-        self.close_btn.setProperty("danger", "true")
-
-        for btn in (self.mini_btn, self.dock_btn, self.close_btn):
-            self.controls_row.addWidget(btn)
+        self.controls_row.addWidget(self.dock_btn)
 
         root.addWidget(self.header)
 
@@ -474,7 +513,7 @@ class FloatingPiPWindow(QFrame):
         btn = self._make_bar_btn(text, tooltip, self.controls, slot)
         if danger:
             btn.setProperty("danger", "true")
-        insert_at = max(0, self.controls_row.indexOf(self.mini_btn))
+        insert_at = max(0, self.controls_row.indexOf(self.dock_btn))
         self.controls_row.insertWidget(insert_at, btn)
         return btn
 
@@ -699,13 +738,10 @@ class FloatingPiPWindow(QFrame):
         btn = getattr(self, "max_btn", None)
         if btn is None:
             return
-        color = self.app.colors["text"]
         if self._maximized:
-            btn.setIcon(make_ui_icon("pip_dock", color, size=13))
             btn.setToolTip("Restore window size")
             btn.setAccessibleName("Restore window size")
         else:
-            btn.setIcon(make_ui_icon("expand", color, size=13))
             btn.setToolTip("Fill the screen")
             btn.setAccessibleName("Fill the screen")
 
@@ -757,8 +793,8 @@ class FloatingPiPWindow(QFrame):
             else:
                 self.body.hide()
             new_w, new_h = self._mini_w, self._mini_h
-            self.mini_btn.setText("▢")
             self.mini_btn.setToolTip(self._expand_tooltip)
+            self.mini_btn.setAccessibleName(self._expand_tooltip)
         else:
             if self._keep_alive_when_mini:
                 self.body.setMinimumSize(0, 0)
@@ -770,8 +806,8 @@ class FloatingPiPWindow(QFrame):
             else:
                 self.body.show()
             new_w, new_h = self._expanded_size
-            self.mini_btn.setText("▬")
             self.mini_btn.setToolTip(self._mini_tooltip)
+            self.mini_btn.setAccessibleName(self._mini_tooltip)
 
         new_x = right_edge - new_w + 1
         new_y = bottom_edge - new_h + 1

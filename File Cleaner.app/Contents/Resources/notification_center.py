@@ -1398,7 +1398,12 @@ class NotificationCenterPopover(QFrame):
         self.setMaximumHeight(540)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAutoFillBackground(False)
         self._corner_radius = 14.0
+        self._glass_fill = QColor("#2A2D38")
+        self._glass_border = QColor("#3A3D4A")
+        self._glass_alpha = 242
+        self._native_glass = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 11, 12, 12)
@@ -1413,28 +1418,14 @@ class NotificationCenterPopover(QFrame):
         self.title_lbl.setObjectName("NotifPopoverTitle")
         hdr.addWidget(self.title_lbl, 1)
 
-        self.dnd_btn = QPushButton("DND", self)
-        self.dnd_btn.setObjectName("NotifPopoverPill")
-        self.dnd_btn.setCheckable(True)
-        self.dnd_btn.setToolTip("Do Not Disturb — Silence banners & sounds while keeping history")
-        self.dnd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.dnd_btn.clicked.connect(self.manager.toggle_dnd)
-        hdr.addWidget(self.dnd_btn)
-
-        self.sound_btn = QPushButton("Sound", self)
-        self.sound_btn.setObjectName("NotifPopoverPill")
-        self.sound_btn.setCheckable(True)
-        self.sound_btn.setToolTip("Toggle macOS notification sound")
-        self.sound_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.sound_btn.clicked.connect(self.manager.toggle_sound)
-        hdr.addWidget(self.sound_btn)
-
-        self.test_btn = QPushButton("Test", self)
-        self.test_btn.setObjectName("NotifPopoverPill")
-        self.test_btn.setToolTip("Send a rich test notification with image preview & actions")
-        self.test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.test_btn.clicked.connect(self.manager.send_test_notification)
-        hdr.addWidget(self.test_btn)
+        self.alert_btn = QPushButton("", self)
+        self.alert_btn.setObjectName("NotifPopoverPill")
+        self.alert_btn.setCheckable(True)
+        self.alert_btn.setFixedSize(28, 24)
+        self.alert_btn.setIconSize(QSize(14, 14))
+        self.alert_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.alert_btn.clicked.connect(self.manager.toggle_alert_mode)
+        hdr.addWidget(self.alert_btn)
 
         self.clear_btn = QPushButton("Clear", self)
         self.clear_btn.setObjectName("NotifPopoverPill")
@@ -1470,20 +1461,86 @@ class NotificationCenterPopover(QFrame):
 
         self.apply_theme()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._install_native_glass()
+
+    def _install_native_glass(self) -> None:
+        if self._native_glass or sys.platform != "darwin":
+            return
+        try:
+            from ctypes import c_void_p
+            import objc
+            from AppKit import (
+                NSColor,
+                NSVisualEffectBlendingModeBehindWindow,
+                NSVisualEffectMaterialPopover,
+                NSVisualEffectStateActive,
+                NSVisualEffectView,
+            )
+
+            nsview = objc.objc_object(c_void_p=int(self.winId()))
+            nswindow = nsview.window()
+            if nswindow is None:
+                return
+            nswindow.setOpaque_(False)
+            nswindow.setBackgroundColor_(NSColor.clearColor())
+            nswindow.setHasShadow_(True)
+            effect = NSVisualEffectView.alloc().initWithFrame_(nsview.bounds())
+            effect.setAutoresizingMask_(18)  # NSViewWidthSizable | NSViewHeightSizable
+            effect.setMaterial_(NSVisualEffectMaterialPopover)
+            effect.setBlendingMode_(NSVisualEffectBlendingModeBehindWindow)
+            effect.setState_(NSVisualEffectStateActive)
+            effect.setWantsLayer_(True)
+            layer = effect.layer()
+            if layer is not None:
+                layer.setCornerRadius_(self._corner_radius)
+                layer.setMasksToBounds_(True)
+            nsview.addSubview_positioned_relativeTo_(effect, -1, None)  # NSWindowBelow
+            self._native_glass = True
+            self._glass_alpha = 168 if self.manager.dark_mode else 188
+        except Exception:
+            self._native_glass = False
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         outline = QPainterPath()
         outline.addRoundedRect(QRectF(self.rect()), self._corner_radius, self._corner_radius)
         self.setMask(QRegion(outline.toFillPolygon().toPolygon()))
 
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(0.5, 0.5, max(1.0, self.width() - 1.0), max(1.0, self.height() - 1.0))
+        path = QPainterPath()
+        path.addRoundedRect(rect, self._corner_radius, self._corner_radius)
+        fill = QColor(self._glass_fill)
+        fill.setAlpha(self._glass_alpha)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(fill)
+        painter.drawPath(path)
+        sheen = QColor(255, 255, 255, 28 if self.manager.dark_mode else 70)
+        painter.setBrush(sheen)
+        painter.drawRoundedRect(QRectF(rect.x(), rect.y(), rect.width(), 22), self._corner_radius, self._corner_radius)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(self._glass_border, 1.0))
+        painter.drawPath(path)
+        painter.end()
+
     def apply_theme(self) -> None:
         c = self.manager.colors
         dark = self.manager.dark_mode
         card_bg = c["alternate"] if dark else "#F7F8FB"
+        self._glass_fill = QColor(c["surface"])
+        self._glass_border = QColor(c["line"])
+        if self._native_glass:
+            self._glass_alpha = 168 if dark else 188
+        else:
+            self._glass_alpha = 246 if dark else 250
         self.setStyleSheet(f"""
             #NotifPopover {{
-                background: {c["surface"]};
-                border: 1px solid {c["line"]};
+                background: transparent;
+                border: none;
                 border-radius: 14px;
             }}
             #NotifPopoverTitle {{
@@ -1499,7 +1556,7 @@ class NotificationCenterPopover(QFrame):
                 border-radius: 7px;
                 font-size: 11px;
                 font-weight: 600;
-                padding: 3px 8px;
+                padding: 3px 6px;
             }}
             #NotifPopoverPill:hover {{
                 background: {c["button_hover"]};
@@ -1515,6 +1572,24 @@ class NotificationCenterPopover(QFrame):
                 border-radius: 8px;
             }}
             #NotifPopoverScroll, #NotifPopoverScroll > QWidget > QWidget {{
+                background: transparent;
+            }}
+            #NotifPopoverScroll QScrollBar:vertical {{
+                background: transparent;
+                width: 10px;
+                margin: 2px;
+            }}
+            #NotifPopoverScroll QScrollBar::handle:vertical {{
+                background: {c["line"]};
+                border-radius: 4px;
+                min-height: 24px;
+            }}
+            #NotifPopoverScroll QScrollBar::add-line:vertical,
+            #NotifPopoverScroll QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
+            #NotifPopoverScroll QScrollBar::add-page:vertical,
+            #NotifPopoverScroll QScrollBar::sub-page:vertical {{
                 background: transparent;
             }}
             #NotifHistoryCard {{
@@ -1576,11 +1651,20 @@ class NotificationCenterPopover(QFrame):
         """)
         self.refresh_contents()
 
+    def _sync_alert_btn(self) -> None:
+        dnd = bool(self.manager.dnd)
+        color = self.manager.colors["text"]
+        self.alert_btn.setChecked(dnd)
+        self.alert_btn.setIcon(make_ui_icon("bell_off" if dnd else "bell", color, 14))
+        if dnd:
+            self.alert_btn.setToolTip("Do Not Disturb is on — click for sound and banners")
+            self.alert_btn.setAccessibleName("Turn off Do Not Disturb")
+        else:
+            self.alert_btn.setToolTip("Sound on — click for Do Not Disturb")
+            self.alert_btn.setAccessibleName("Turn on Do Not Disturb")
+
     def refresh_contents(self) -> None:
-        self.dnd_btn.setChecked(self.manager.dnd)
-        self.dnd_btn.setText("DND On" if self.manager.dnd else "DND")
-        self.sound_btn.setChecked(self.manager.sound_enabled)
-        self.sound_btn.setText("Sound" if self.manager.sound_enabled else "Muted")
+        self._sync_alert_btn()
         self.clear_btn.setEnabled(bool(self.manager.history))
 
         # Rebuild muted strip
@@ -1759,6 +1843,14 @@ class NotificationCenterManager(QObject):
     def toggle_sound(self) -> None:
         self.sound_enabled = not self.sound_enabled
         self._save_prefs()
+        if self._popover is not None and self._popover.isVisible():
+            self._popover.refresh_contents()
+
+    def toggle_alert_mode(self) -> None:
+        self.dnd = not self.dnd
+        self.sound_enabled = not self.dnd
+        self._save_prefs()
+        self._sync_bell_button()
         if self._popover is not None and self._popover.isVisible():
             self._popover.refresh_contents()
 
