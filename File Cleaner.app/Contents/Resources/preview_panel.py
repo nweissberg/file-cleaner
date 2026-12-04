@@ -140,6 +140,7 @@ from skeleton import SkeletonTile
 from scanner import Scan, Size, folder_size, folder_stamp
 from storage import format_size
 from code_beautifier import beautify_code
+from pointer_lock import install_pointer_lock_on_view
 from web_browser import ChromiumBrowserWidget, HTML_WEB_EXTENSIONS, LocalHtmlPreviewWidget
 from data_preview import (
     DATABASE_EXTENSIONS,
@@ -194,7 +195,7 @@ from preview_renderers import (
 
 def _configure_web_view(view):
     view.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-    page = view.page()
+    page = install_pointer_lock_on_view(view) or view.page()
     page.setBackgroundColor(QColor("#111620"))
     settings = view.settings()
     if QWebEngineSettings is not None:

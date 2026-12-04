@@ -113,6 +113,11 @@ from browser_mcp_bridge import (
     TELEMETRY_INJECT_JS,
     TabTelemetry,
 )
+from pointer_lock import (
+    handle_pointer_lock_console,
+    install_pointer_lock_script,
+    pointer_lock_controller,
+)
 try:
     from notification_center import NOTIFICATION_BRIDGE_INJECT_JS, NotificationAction
 except ImportError:
@@ -291,6 +296,7 @@ def _configure_chromium_profile(profile: "QWebEngineProfile") -> None:
                 bot_script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
                 bot_script.setRunsOnSubFrames(False)
                 scripts.insert(bot_script)
+            install_pointer_lock_script(scripts)
         except Exception:
             pass
 
@@ -886,6 +892,8 @@ if QWebEnginePage is not None:
             return super().acceptNavigationRequest(url, nav_type, is_main_frame)
 
         def javaScriptConsoleMessage(self, level, message, lineNumber, sourceID):
+            if isinstance(message, str) and handle_pointer_lock_console(self, message):
+                return
             if message in ("__FC_WA_PIN_OPEN__", "__FC_WA_PIN_CHANGED__"):
                 if LocationDialog and self.url().scheme() == "https" and self.url().host() == "web.whatsapp.com":
                     if self._location_dialog is None and message == "__FC_WA_PIN_OPEN__":
@@ -2290,6 +2298,8 @@ class ChromiumBrowserWidget(QWidget):
         if not (0 <= index < len(self._bar_tabs)):
             return
         tab = self._bar_tabs[index]
+        current_page = tab.view.page() if tab.view is not None else None
+        pointer_lock_controller().unlock_unless_page(current_page)
         if self._element_picker is not None and self._element_picker.view is not tab.view:
             self._cancel_element_picker()
         self.tab_stack.setCurrentWidget(tab)
@@ -2741,6 +2751,8 @@ class ChromiumBrowserWidget(QWidget):
         """, load_declared_icons)
 
     def _on_tab_load_started(self, tab: _BrowserTab) -> None:
+        if tab.view is not None and tab.view.page() is not None:
+            pointer_lock_controller().unlock_if_page(tab.view.page())
         tab.is_loading = True
         tab.load_epoch += 1
         tab.load_progress = 8
@@ -4385,6 +4397,7 @@ class ChromiumBrowserWidget(QWidget):
 
     def cleanup(self) -> None:
         """Tear down all PiP windows and WebEngine pages before QWebEngineProfile destruction."""
+        pointer_lock_controller().unlock()
         self._media_probe_timer.stop()
         self._cancel_element_picker()
         if hasattr(self, "ai_control") and self.ai_control is not None:
