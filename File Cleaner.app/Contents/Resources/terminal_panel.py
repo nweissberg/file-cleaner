@@ -2184,7 +2184,6 @@ class TerminalDrawerPanel(QFrame):
         self.cwd_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         h_layout.addWidget(self.cwd_label, 1)
 
-        self.new_btn = self._make_hdr_btn("+", "New Terminal Tab (⌘T)", self._new_tab_here)
         self.favorites_btn = self._make_hdr_btn("★", "Toggle Favorite Commands", self._toggle_favorites)
         self.favorites_btn.setAccessibleName("Toggle favorite commands")
         self.favorites_btn.setCheckable(True)
@@ -2195,12 +2194,10 @@ class TerminalDrawerPanel(QFrame):
         self.wrap_btn.setChecked(False)
         self.wrap_btn.setEnabled(False)
         self.clear_btn = self._make_hdr_btn("⌫", "Clear Terminal (⌘K)", self._clear_active)
-        self.pip_btn = self._make_hdr_btn("", "Pop out active terminal into Picture in Picture", self._pop_out_active_tab)
         self.close_btn = self._make_hdr_btn("×", "Close Active Terminal Session (⌘W)", self._close_active_tab, danger=True)
 
         for btn in (
-            self.new_btn, self.favorites_btn, self.wrap_btn, self.clear_btn,
-            self.pip_btn, self.close_btn,
+            self.favorites_btn, self.wrap_btn, self.clear_btn, self.close_btn,
         ):
             h_layout.addWidget(btn)
 
@@ -2443,11 +2440,6 @@ class TerminalDrawerPanel(QFrame):
         if callable(self._on_sessions_changed):
             self._on_sessions_changed()
         self._schedule_workspace_save()
-
-    def _pop_out_active_tab(self) -> None:
-        sess = self.active_session()
-        if sess is not None:
-            self.enter_session_pip(sess)
 
     def _on_pip_window_state_changed(self, pip_win: FloatingPiPWindow) -> None:
         self._last_pip_window_state = pip_win.window_state()
@@ -2915,8 +2907,6 @@ class TerminalDrawerPanel(QFrame):
         active = self.active_session()
         self.wrap_btn.setEnabled(active is not None)
         self.wrap_btn.setChecked(bool(active is not None and active.canvas.wrap_lines))
-        if hasattr(self, "pip_btn"):
-            self.pip_btn.setEnabled(active is not None)
         if hasattr(self, "term_tab_strip"):
             term_icon = make_ui_icon("terminal", self.app.colors["text"], size=14)
             visuals = []
@@ -3080,9 +3070,6 @@ class TerminalDrawerPanel(QFrame):
                 color: #FFFFFF;
             }}
         """)
-        if hasattr(self, "pip_btn"):
-            self.pip_btn.setIcon(make_ui_icon("pip", c["text"], size=13))
-            self.pip_btn.setIconSize(QSize(13, 13))
         if hasattr(self, "term_tab_strip"):
             self.term_tab_strip.apply_theme(c, dark)
             self._refresh_header_labels()
