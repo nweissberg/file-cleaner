@@ -1672,6 +1672,7 @@ class _GridTile(QFrame):
                 self._media_stack.setCurrentWidget(self.video_widget)
             self.media_active = True
             self._sync_media_buttons()
+            self._apply_tile_media_restore()
             return
 
         if unmute:
@@ -1702,6 +1703,23 @@ class _GridTile(QFrame):
         self.media_player.play()
         self._sync_media_buttons()
         self._sync_media_tracks()
+        self._apply_tile_media_restore()
+
+    def _apply_tile_media_restore(self, _attempt: int = 0):
+        restore = getattr(self, "_restore_media", None)
+        if not isinstance(restore, dict) or self.media_player is None:
+            return
+        pos = restore.get("position")
+        duration = int(self.media_player.duration() or 0)
+        if type(pos) is int and pos > 0 and duration <= 0 and _attempt < 25:
+            QTimer.singleShot(80, lambda: self._apply_tile_media_restore(_attempt + 1))
+            return
+        if type(pos) is int and pos > 0:
+            self.media_player.setPosition(min(pos, duration) if duration > 0 else pos)
+        if restore.get("playing") is False:
+            self.media_player.pause()
+        self._restore_media = None
+        self._sync_media_buttons()
 
     def set_loop_mode(self, loop: bool):
         self._video_loop = bool(loop)
@@ -2047,6 +2065,7 @@ class _MultiPreviewGrid(QScrollArea):
         self.zoom_level = 0
         self._active_media_tiles: list[_GridTile] = []
         self._user_pinned_media: _GridTile | None = None
+        self._pending_grid_media: list[dict] | None = None
         self._media_cursor = 0
         self._loaded_3d_count = 0
         self._loaded_memory_bytes = 0
@@ -2641,9 +2660,11 @@ class _MultiPreviewGrid(QScrollArea):
         if mode == "manual":
             for tile in self._active_media_tiles:
                 tile.set_loop_mode(True)
+            self._apply_pending_grid_media()
             return
 
         if not visible_videos:
+            self._apply_pending_grid_media()
             return
 
         if mode == "visible":
@@ -2655,6 +2676,7 @@ class _MultiPreviewGrid(QScrollArea):
                 if tile not in self._active_media_tiles:
                     tile.start_media_playback(loop=True, unmute=False)
                     self._active_media_tiles.append(tile)
+            self._apply_pending_grid_media()
             return
 
         # Sequential mode ("sequential"): play up to max_sim visible videos; when one finishes, start the next!
@@ -2675,6 +2697,25 @@ class _MultiPreviewGrid(QScrollArea):
                     tile.start_media_playback(loop=should_loop, unmute=False)
                     self._active_media_tiles.append(tile)
                     self._media_cursor = (tile.grid_index + 1) % max(1, len(self._tiles))
+        self._apply_pending_grid_media()
+
+    def _apply_pending_grid_media(self):
+        pending = self._pending_grid_media
+        if not pending:
+            return
+        remaining = []
+        by_path = {str(tile.path): tile for tile in self._tiles}
+        for rec in pending:
+            if not isinstance(rec, dict):
+                continue
+            tile = by_path.get(str(rec.get("path") or ""))
+            if tile is None or tile.load_state != "loaded":
+                remaining.append(rec)
+                continue
+            tile._restore_media = rec
+            unmute = rec.get("muted") is not True
+            self._on_tile_media_requested(tile, unmute)
+        self._pending_grid_media = remaining or None
 
     def _on_tile_media_finished(self, tile: _GridTile):
         if tile in self._active_media_tiles:
@@ -3878,6 +3919,7 @@ class PreviewPanel(QFrame):
         self._header_tear_off = None
         self._active_preview_mode = "auto"
         self._workspace_preview = {}
+        self._pending_media_restore = None
         self._hierarchy_splitter_state = None
         self._link_info: dict | None = None
         self._splitter_sized = False
@@ -4784,15 +4826,34 @@ class PreviewPanel(QFrame):
             state["scroll"] = [view.horizontalScrollBar().value(), view.verticalScrollBar().value()]
         if page == self.PAGE_IMAGE:
             state["image"] = [self.image_view._zoom, self.image_view._pan.x(), self.image_view._pan.y()]
-        if page == self.PAGE_MEDIA and self.media_player is not None:
+        if self.media_player is not None and not self.media_player.source().isEmpty():
             state["media"] = {
-                "position": self.media_player.position(),
+                "path": self.media_player.source().toLocalFile(),
+                "position": int(self.media_player.position()),
                 "playing": self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState,
-                "muted": self.audio_output.isMuted(),
+                "muted": self.audio_output.isMuted() if self.audio_output is not None else False,
                 "video_track": self.media_player.activeVideoTrack(),
                 "audio_track": self.media_player.activeAudioTrack(),
                 "subtitle_track": self.media_player.activeSubtitleTrack(),
             }
+        grid_media = []
+        if page == self.PAGE_GRID and hasattr(self, "grid_view"):
+            for tile in list(getattr(self.grid_view, "_active_media_tiles", [])):
+                player = getattr(tile, "media_player", None)
+                if player is None or player.source().isEmpty():
+                    continue
+                muted = tile.audio_output.isMuted() if getattr(tile, "audio_output", None) is not None else True
+                playing = player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+                if not playing and muted:
+                    continue
+                grid_media.append({
+                    "path": str(tile.path),
+                    "position": int(player.position()),
+                    "playing": playing,
+                    "muted": muted,
+                })
+        if grid_media:
+            state["grid_media"] = grid_media
         return state
 
     def restore_workspace_options(self, state):
@@ -4833,6 +4894,9 @@ class PreviewPanel(QFrame):
                 return
 
         self._workspace_preview = state.copy()
+        grid_media = state.get("grid_media")
+        if isinstance(grid_media, list) and hasattr(self, "grid_view"):
+            self.grid_view._pending_grid_media = [rec for rec in grid_media if isinstance(rec, dict)]
         mode = state.get("mode")
         mode = mode if mode in ("text", "binary") and state.get("path") == state.get("active_path") else "auto"
         path = self._existing_workspace_path(state.get("path"))
@@ -6780,7 +6844,13 @@ class PreviewPanel(QFrame):
             self.video_widget.show()
         source = QUrl.fromLocalFile(str(path))
         state = self._workspace_preview
-        saved = state.get("media") if state.get("active_path") == str(path) else None
+        saved = state.get("media") if isinstance(state, dict) else None
+        if not isinstance(saved, dict) or (
+            saved.get("path") not in (None, str(path), source.toLocalFile())
+            and state.get("active_path") != str(path)
+        ):
+            saved = None
+        self._pending_media_restore = None
         if isinstance(saved, dict):
             muted = saved.get("muted") is True
             self.audio_output.setMuted(muted)
@@ -6793,11 +6863,23 @@ class PreviewPanel(QFrame):
                     "subtitle_track": saved.get("subtitle_track"),
                 },
             )
+            position = saved.get("position")
+            self._pending_media_restore = {
+                "path": str(path),
+                "position": position if type(position) is int and position > 0 else 0,
+                "playing": saved.get("playing") is True,
+                "attempts": 0,
+            }
         self.media_player.setSource(source)
         self.stack.setCurrentIndex(self.PAGE_MEDIA)
         self._sync_media_tracks()
-        if not isinstance(saved, dict) or saved.get("playing") is True:
+        if self._pending_media_restore is None:
             self.media_player.play()
+        elif self._pending_media_restore["playing"] and self._pending_media_restore["position"] <= 0:
+            self.media_player.play()
+            self._pending_media_restore = None
+        else:
+            QTimer.singleShot(0, self._apply_pending_media_restore)
 
     def _hide_media_tracks_bar(self):
         if self.media_tracks_bar is not None:
@@ -6812,10 +6894,44 @@ class PreviewPanel(QFrame):
         if status in (
             QMediaPlayer.MediaStatus.LoadedMedia,
             QMediaPlayer.MediaStatus.BufferedMedia,
+        ):
+            self._apply_pending_media_restore()
+            self._sync_media_tracks()
+        elif status in (
             QMediaPlayer.MediaStatus.NoMedia,
             QMediaPlayer.MediaStatus.InvalidMedia,
         ):
             self._sync_media_tracks()
+
+    def _apply_pending_media_restore(self):
+        pending = self._pending_media_restore
+        if not pending or self.media_player is None:
+            return
+        src = self.media_player.source().toLocalFile()
+        want = pending.get("path") or ""
+        if not src:
+            attempts = int(pending.get("attempts") or 0)
+            if attempts < 25:
+                pending["attempts"] = attempts + 1
+                QTimer.singleShot(80, self._apply_pending_media_restore)
+            return
+        if want and src != want and str(Path(src)) != str(Path(want)):
+            return
+        duration = int(self.media_player.duration() or 0)
+        pos = pending.get("position") or 0
+        if pos > 0 and duration <= 0:
+            attempts = int(pending.get("attempts") or 0)
+            if attempts < 25:
+                pending["attempts"] = attempts + 1
+                QTimer.singleShot(80, self._apply_pending_media_restore)
+            return
+        if pos > 0:
+            self.media_player.setPosition(min(pos, duration) if duration > 0 else pos)
+        if pending.get("playing") is True:
+            self.media_player.play()
+        elif self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.media_player.pause()
+        self._pending_media_restore = None
 
     def _sync_media_tracks(self, *_args):
         if self.media_player is None or self.media_tracks_bar is None:
@@ -6903,13 +7019,8 @@ class PreviewPanel(QFrame):
 
     def _on_media_duration(self, duration_ms):
         self.media_slider.setRange(0, duration_ms)
-        state = self._workspace_preview
-        if duration_ms > 0 and state.get("active_path") == self.media_player.source().toLocalFile():
-            saved = state.pop("media", None)
-            if isinstance(saved, dict):
-                position = saved.get("position")
-                if type(position) is int and position >= 0:
-                    self.media_player.setPosition(min(position, duration_ms))
+        if duration_ms > 0:
+            self._apply_pending_media_restore()
 
     def _on_media_position(self, pos_ms):
         if not self.media_slider.isSliderDown():
