@@ -56,6 +56,15 @@ step 3 "Ensure local git branch is clean and committed"
 if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git init -b main
 fi
+if [[ -d .git/rebase-merge || -d .git/rebase-apply ]]; then
+    echo "Clearing an unfinished rebase from a previous run..."
+    git rebase --abort || rm -rf .git/rebase-merge .git/rebase-apply
+fi
+if git show-ref --verify --quiet refs/heads/main; then
+    git checkout main
+else
+    git checkout -B main
+fi
 if [[ -n "$(git status --porcelain)" ]]; then
     echo "Uncommitted changes detected. Staging and committing..."
     git add .
@@ -73,8 +82,15 @@ if gh repo view "$REPO" >/dev/null 2>&1; then
         git remote set-url origin "https://github.com/$REPO.git"
     fi
     git push -u origin main || {
-        echo "Push failed. Trying pull --rebase and re-pushing..."
-        git pull --rebase origin main && git push -u origin main || { echo "Could not push main."; exit 1; }
+        echo "Push failed. Rebasing local main onto origin/main..."
+        git fetch origin main
+        if ! git rebase origin/main; then
+            echo "Rebase conflict. Keeping this project's README and continuing..."
+            git checkout --theirs -- README.md 2>/dev/null || true
+            git add README.md
+            GIT_EDITOR=true git rebase --continue || { echo "Could not finish rebase."; exit 1; }
+        fi
+        git push -u origin main || { echo "Could not push main."; exit 1; }
     }
 else
     gh repo create "$REPO" --private --source=. --remote=origin --push || {
@@ -103,8 +119,13 @@ fi
 
 # --- Step 6: Create or update GitHub Release $TAG ---
 step 6 "Create or update GitHub Release $TAG"
-if ! git rev-parse "$TAG" >/dev/null 2>&1; then
-    git tag "$TAG"
+if git rev-parse "$TAG" >/dev/null 2>&1; then
+    if ! git merge-base --is-ancestor "$TAG" HEAD; then
+        echo "Moving $TAG onto the current main history..."
+        git tag -f "$TAG" HEAD
+    fi
+else
+    git tag "$TAG" HEAD
 fi
 
 UPLOAD_ARGS=()

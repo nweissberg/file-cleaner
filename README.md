@@ -1,7 +1,3 @@
-<<<<<<< HEAD
-# file-cleaner
-Desktop file explorer, disk usage scanner and previewer with Imaginy 3D integration.
-=======
 # File Cleaner
 
 A fast, cross-platform desktop storage browser, rich file previewer, embedded web browser, AI assistant, and 3D model viewer built with Python and PySide6 — available for **macOS**, **Windows**, and **Linux**.
@@ -95,4 +91,3 @@ Double-click **`Publish File Cleaner to GitHub.command`** on macOS. It will:
 ## Third-Party Notices
 
 Bundled third-party licenses (Assimp, Draco, Three.js, fflate, Leaflet, Pygments, Qt/PySide6, Python) are included in `File Cleaner.app/Contents/Resources/Third-Party Notices/`.
->>>>>>> 4b64c47 (Update File Cleaner release files and documentation)
