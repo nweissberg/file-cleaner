@@ -5,12 +5,22 @@ import os
 from pathlib import Path
 
 try:
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QSize, Qt
     from PySide6.QtGui import QColor, QPainter, QPainterPath
-    from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+    from PySide6.QtWidgets import (
+        QFrame,
+        QHBoxLayout,
+        QLabel,
+        QMenu,
+        QToolButton,
+        QVBoxLayout,
+        QWidget,
+    )
+    from ui_widgets import make_ui_icon
 except ImportError:
-    Qt = QColor = QPainter = QPainterPath = None
-    QFrame = QHBoxLayout = QLabel = QVBoxLayout = QWidget = object
+    QSize = Qt = QColor = QPainter = QPainterPath = None
+    QFrame = QHBoxLayout = QLabel = QMenu = QToolButton = QVBoxLayout = QWidget = object
+    make_ui_icon = None
 
 
 DATA_VOLUME = Path("/System/Volumes/Data")
@@ -118,11 +128,25 @@ class StorageBar(QFrame):
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
+
+        self.menu_btn = QToolButton(self)
+        self.menu_btn.setObjectName("StorageMenuBtn")
+        self.menu_btn.setFixedSize(22, 22)
+        self.menu_btn.setIconSize(QSize(14, 14))
+        self.menu_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.menu_btn.setAutoRaise(True)
+        self.menu_btn.setToolTip("Storage tools")
+        self.menu_btn.setAccessibleName("Storage tools")
+        self.menu_btn.clicked.connect(self._open_menu)
+        self.menu_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.menu_btn.customContextMenuRequested.connect(self._open_menu)
+
         self.summary = QLabel("Reading storage…", self)
         self.summary.setObjectName("StorageSummary")
         self.detail = QLabel("", self)
         self.detail.setObjectName("StorageDetail")
         self.detail.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self.menu_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         row.addWidget(self.summary, 1)
         row.addWidget(self.detail, 0)
         layout.addLayout(row)
@@ -131,7 +155,29 @@ class StorageBar(QFrame):
         layout.addWidget(self.track)
         self.apply_theme()
 
+    def _open_menu(self, _pos=None):
+        menu = QMenu(self.menu_btn)
+        add_icon = getattr(self.app, "_add_sidebar_icon_actions", None)
+        if callable(add_icon):
+            add_icon(menu, "toolbar:storage", "Storage tools", "wand")
+            menu.addSeparator()
+        dup = menu.addAction("Find Duplicate Files…")
+        dup.triggered.connect(lambda: self.app.find_duplicates(self.app.path))
+        cache = menu.addAction("Clear Cache & Temporary Memory…")
+        cache.triggered.connect(lambda: self.app.open_cache_cleaner())
+        menu.addSeparator()
+        refresh = menu.addAction("Refresh Disk Space")
+        refresh.triggered.connect(lambda: self.update_path(self.app.path))
+        menu.exec(self.menu_btn.mapToGlobal(self.menu_btn.rect().bottomLeft()))
+        menu.deleteLater()
+
     def apply_theme(self):
+        apply_icon = getattr(self.app, "_apply_storage_tool_icon", None)
+        if callable(apply_icon):
+            apply_icon()
+        elif make_ui_icon is not None:
+            icon_color = self.app.colors.get("muted") or self.app.colors.get("text", "#8A94A6")
+            self.menu_btn.setIcon(make_ui_icon("wand", icon_color, 14))
         self._update_track()
 
     def update_path(self, path):

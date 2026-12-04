@@ -4432,6 +4432,7 @@ class FileCleaner(QMainWindow):
             ("toolbar:filter", "Filter", "search", self.filter_entry, "search"),
             ("toolbar:refresh", "Refresh", "refresh", self.scan_button, "refresh"),
             ("toolbar:notifications", "Notifications", "bell", self.notifications_button, "bell"),
+            ("toolbar:storage", "Storage tools", "wand", self.storage.menu_btn, "wand"),
         )
 
     def _toolbar_button_icon(self, key: str, default_icon: str, *, ui_name: str, size: int = 16):
@@ -4462,6 +4463,12 @@ class FileCleaner(QMainWindow):
             else:
                 widget.setIcon(icon)
 
+    def _apply_storage_tool_icon(self):
+        storage = getattr(self, "storage", None)
+        if storage is None or not hasattr(storage, "menu_btn"):
+            return
+        storage.menu_btn.setIcon(self._toolbar_button_icon("toolbar:storage", "wand", ui_name="wand", size=14))
+
     def _bind_toolbar_icon_menus(self):
         def bind(widget, key, title, default_icon):
             target = widget.button if widget is self.filter_entry else widget
@@ -4476,6 +4483,8 @@ class FileCleaner(QMainWindow):
             target.customContextMenuRequested.connect(show_menu)
 
         for key, title, default_icon, widget, _ui in self._toolbar_icon_specs():
+            if widget is getattr(self.storage, "menu_btn", None):
+                continue
             bind(widget, key, title, default_icon)
 
         def notification_icon(dnd=False, color="#FFFFFF"):
