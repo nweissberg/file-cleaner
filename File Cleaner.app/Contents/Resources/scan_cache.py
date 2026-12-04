@@ -152,6 +152,23 @@ class ScanCache:
             _, oldest = records.popitem(last=False)
             self.listing_items -= len(oldest[2])
 
+    def clear(self) -> int:
+        """Thread-safely reset all in-memory cache records and remove scan.json on disk."""
+        freed = 0
+        with self.write_lock:
+            with self.lock:
+                self.records = {table: OrderedDict() for table in ("sizes", "visible_sizes", "listings")}
+                self.listing_items = 0
+                self.revision = 0
+                self.saved_revision = 0
+            try:
+                if self.path.exists():
+                    freed = self.path.stat().st_size
+                    self.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return freed
+
     def save(self):
         with self.write_lock:
             with self.lock:
