@@ -86,6 +86,7 @@ from PySide6.QtWidgets import (
 
 from ai_chat import AIChatPanel, AgentProfileDialog
 from archive_preview import ARCHIVE_SUFFIXES, extract_archive
+from cache_cleaner import CacheCleanerDialog
 from duplicates import DuplicatesDialog
 from file_tabs import FileBrowserTab, FileTabStrip, FileTabVisual
 from floating_pip import FloatingFileTabView, FloatingPiPWindow
@@ -2187,7 +2188,13 @@ class FileTreeWidget(QTreeWidget):
             self.browser.preview_selection()
             event.accept()
             return
-        if (key == Qt.Key.Key_Backspace and (mods & Qt.KeyboardModifier.ControlModifier)) or key == Qt.Key.Key_Delete:
+        if key in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete) and (mods & Qt.KeyboardModifier.ShiftModifier):
+            self.browser.permanently_delete_selection()
+            event.accept()
+            return
+        if (key == Qt.Key.Key_Backspace and (mods & Qt.KeyboardModifier.ControlModifier)) or (
+            key == Qt.Key.Key_Delete and not (mods & Qt.KeyboardModifier.ShiftModifier)
+        ):
             self.browser.trash_selection()
             event.accept()
             return
@@ -2253,6 +2260,7 @@ class FileCleaner(QMainWindow):
         self._sidebar_brand_icon = None
         self._sidebar_brand_title = None
         self.duplicate_dialogs = []
+        self.cache_cleaner_dialog = None
         self.pending_select_name = None
         pins = sidebar_data.get("pins")
         self.pins = []
@@ -2576,6 +2584,22 @@ class FileCleaner(QMainWindow):
                 border: 1px solid {c["line"]};
                 border-radius: 10px;
             }}
+            #StorageMenuBtn {{
+                background: transparent;
+                border: none;
+                border-radius: 6px;
+                padding: 2px;
+            }}
+            #StorageMenuBtn:hover {{
+                background: {c["button_hover"]};
+            }}
+            #StorageMenuBtn:pressed {{
+                background: {c["button_hover"]};
+            }}
+            #StorageMenuBtn::menu-indicator {{
+                image: none;
+                width: 0px;
+            }}
             #StorageSummary {{
                 color: {c["text"]};
                 font-size: 11px;
@@ -2775,6 +2799,8 @@ class FileCleaner(QMainWindow):
             self.imaginy_print_bot.apply_theme()
         for dlg in list(self.duplicate_dialogs):
             dlg.apply_theme()
+        if self.cache_cleaner_dialog is not None:
+            self.cache_cleaner_dialog.apply_theme()
 
     def _refresh_button_icons(self):
         c = self.colors
@@ -3025,7 +3051,7 @@ class FileCleaner(QMainWindow):
             32,
             icon_name="trash",
             role="danger",
-            tooltip="Move selected items to Trash. Right-click for more options.",
+            tooltip="Move selected items to Trash. Shift+Delete permanently deletes after PIN. Right-click for more options.",
         )
         self.trash_button.setAccessibleName("Move to Trash")
         self.trash_button.setEnabled(False)
@@ -6455,6 +6481,22 @@ class FileCleaner(QMainWindow):
         if dlg in self.duplicate_dialogs:
             self.duplicate_dialogs.remove(dlg)
 
+    def open_cache_cleaner(self):
+        if self.cache_cleaner_dialog is not None:
+            self.cache_cleaner_dialog.show()
+            self.cache_cleaner_dialog.raise_()
+            self.cache_cleaner_dialog.activateWindow()
+            return
+        dlg = CacheCleanerDialog(self)
+        self.cache_cleaner_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _unregister_cache_cleaner_dialog(self, dlg):
+        if self.cache_cleaner_dialog is dlg:
+            self.cache_cleaner_dialog = None
+
     def preview_external_file(self, file_path: Path):
         if self.preview_panel is None:
             return
@@ -8004,6 +8046,8 @@ fi
         self.close_preview()
         for dlg in list(self.duplicate_dialogs):
             dlg.close()
+        if self.cache_cleaner_dialog is not None:
+            self.cache_cleaner_dialog.close()
         if getattr(self, "mcp_bridge", None) is not None:
             self.mcp_bridge.stop()
         if self._preview_pip_window is not None:

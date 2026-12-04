@@ -11,6 +11,7 @@ duplicates, guaranteeing exact content equality regardless of filename or timest
 """
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -20,7 +21,7 @@ from queue import Empty, SimpleQueue
 import re
 import stat
 import subprocess
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 
 from PySide6.QtCore import QPoint, QSize, Qt, QTimer
@@ -40,6 +41,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSizePolicy,
+    QStackedWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -47,6 +49,7 @@ from PySide6.QtWidgets import (
 )
 
 from preview_panel import file_kind
+from skeleton import SkeletonListPlaceholder
 from storage import format_size
 from ui_widgets import ResponsiveBarController, ResponsiveButton
 
@@ -126,6 +129,28 @@ class DuplicateGroup:
         dates = {int(e.modified) for e in self.entries if e.modified is not None}
         return len(dates) > 1
 
+    def ordered_entries(self, keep_policy: str = "oldest") -> list[DuplicateEntry]:
+        """Return entries ordered so index 0 is the copy to keep under keep_policy."""
+        if keep_policy == "newest":
+            return sorted(
+                self.entries,
+                key=lambda e: (
+                    -(e.modified if e.modified is not None else float("-inf")),
+                    -(e.created if e.created is not None else float("-inf")),
+                    len(e.relative_path),
+                    _natural_key(e.relative_path),
+                ),
+            )
+        return sorted(
+            self.entries,
+            key=lambda e: (
+                e.created if e.created is not None else float("inf"),
+                e.modified if e.modified is not None else float("inf"),
+                len(e.relative_path),
+                _natural_key(e.relative_path),
+            ),
+        )
+
 
 @dataclass(frozen=True)
 class ScanProgress:
@@ -133,6 +158,9 @@ class ScanProgress:
     message: str
     current: int = 0
     total: int = 0
+    bytes_done: int = 0
+    bytes_total: int = 0
+    percent: int | None = None
 
 
 @dataclass(frozen=True)
@@ -160,7 +188,7 @@ def _partial_hash(path: Path, size: int) -> str:
     return hasher.hexdigest()
 
 
-def _full_sha256(path: Path, cancelled: Event) -> str | None:
+def _full_sha256(path: Path, cancelled: Event, on_chunk=None) -> str | None:
     """Stream the entire file and compute its full SHA-256 content hash."""
     hasher = hashlib.sha256()
     with path.open("rb") as handle:
@@ -171,6 +199,8 @@ def _full_sha256(path: Path, cancelled: Event) -> str | None:
             if not chunk:
                 break
             hasher.update(chunk)
+            if on_chunk is not None:
+                on_chunk(len(chunk))
     return hasher.hexdigest()
 
 
@@ -303,7 +333,7 @@ class DuplicateScanner:
         stack: list[Path] = [self.root]
         last_report = 0.0
 
-        self._emit(ScanProgress("walk", "Scanning folder structure…", 0, 0))
+        self._emit(ScanProgress("walk", "Stage 1/3 · Scanning folder structure…", 0, 0, 0, 0, None))
 
         while stack and not self.cancelled.is_set():
             current_dir = stack.pop()
@@ -335,9 +365,12 @@ class DuplicateScanner:
                 self._emit(
                     ScanProgress(
                         "walk",
-                        f"Scanning files… {total_files:,} files found ({format_size(total_bytes)})",
+                        f"Stage 1/3 · Scanning files… {total_files:,} files found ({format_size(total_bytes)})",
                         0,
                         0,
+                        0,
+                        0,
+                        None,
                     )
                 )
 
@@ -358,91 +391,124 @@ class DuplicateScanner:
             else:
                 large_candidates.append((size, files))
 
-        # Stage 2: Fast partial fingerprint on large files + single-pass full hash on small files.
+        max_workers = min(8, max(2, os.cpu_count() or 4))
+
+        # Stage 2: Multi-core partial fingerprint on large files + single-pass full hash on small files.
         stage2_total = sum(len(files) for _, files in small_candidates) + sum(len(files) for _, files in large_candidates)
-        stage2_done = 0
         confirmed_by_key: dict[tuple[int, str], list[tuple[Path, os.stat_result]]] = defaultdict(list)
         partial_buckets: dict[tuple[int, str], list[tuple[Path, os.stat_result]]] = defaultdict(list)
         inode_full_hash: dict[tuple[int, int], str] = {}
         inode_partial_hash: dict[tuple[int, int], str] = {}
 
+        # Group by unique inode so hard links are hashed only once.
+        large_inode_entries: dict[tuple[int, int], tuple[int, list[tuple[Path, os.stat_result]]]] = {}
+        for size, files in large_candidates:
+            for path, info in files:
+                inode = (info.st_dev, info.st_ino)
+                if inode not in large_inode_entries:
+                    large_inode_entries[inode] = (size, [(path, info)])
+                else:
+                    large_inode_entries[inode][1].append((path, info))
+
+        small_inode_entries: dict[tuple[int, int], tuple[int, list[tuple[Path, os.stat_result]]]] = {}
+        for size, files in small_candidates:
+            for path, info in files:
+                inode = (info.st_dev, info.st_ino)
+                if inode not in small_inode_entries:
+                    small_inode_entries[inode] = (size, [(path, info)])
+                else:
+                    small_inode_entries[inode][1].append((path, info))
+
+        stage2_bytes_total = (
+            sum(min(size, SMALL_FILE_LIMIT) for size, _ in large_inode_entries.values())
+            + sum(size for size, _ in small_inode_entries.values())
+        )
+        stage2_done = 0
+        stage2_bytes_done = 0
+
         if stage2_total > 0:
             self._emit(
                 ScanProgress(
                     "fingerprint",
-                    f"Fingerprinting {stage2_total:,} same-size candidates…",
+                    f"Stage 2/3 · Fingerprinting {stage2_total:,} candidates — 0%",
                     0,
                     stage2_total,
+                    0,
+                    stage2_bytes_total,
+                    0,
                 )
             )
 
-        for size, files in large_candidates:
-            if self.cancelled.is_set():
-                break
-            for path, info in files:
+            def _stage2_worker(kind: str, inode: tuple[int, int], size: int, path: Path):
                 if self.cancelled.is_set():
-                    break
-                inode = (info.st_dev, info.st_ino)
-                digest = inode_partial_hash.get(inode)
-                if digest is None:
-                    try:
+                    return kind, inode, size, None, False
+                try:
+                    if kind == "large":
                         digest = _partial_hash(path, size)
-                        inode_partial_hash[inode] = digest
-                    except OSError:
-                        unreadable += 1
-                        stage2_done += 1
-                        continue
-                partial_buckets[(size, digest)].append((path, info))
-                stage2_done += 1
-                now = monotonic()
-                if now - last_report >= 0.10:
-                    last_report = now
-                    self._emit(
-                        ScanProgress(
-                            "fingerprint",
-                            f"Fingerprinting candidates… {stage2_done:,} / {stage2_total:,}",
-                            stage2_done,
-                            stage2_total,
-                        )
-                    )
-
-        for size, files in small_candidates:
-            if self.cancelled.is_set():
-                break
-            for path, info in files:
-                if self.cancelled.is_set():
-                    break
-                inode = (info.st_dev, info.st_ino)
-                digest = inode_full_hash.get(inode)
-                if digest is None:
-                    try:
+                    else:
                         digest = _full_sha256(path, self.cancelled)
-                    except OSError:
-                        unreadable += 1
-                        stage2_done += 1
-                        continue
-                    if digest is None:
+                    return kind, inode, size, digest, False
+                except OSError:
+                    return kind, inode, size, None, True
+
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = []
+                for inode, (size, entries) in large_inode_entries.items():
+                    if self.cancelled.is_set():
                         break
-                    inode_full_hash[inode] = digest
-                confirmed_by_key[(size, digest)].append((path, info))
-                stage2_done += 1
-                now = monotonic()
-                if now - last_report >= 0.10:
-                    last_report = now
-                    self._emit(
-                        ScanProgress(
-                            "fingerprint",
-                            f"Fingerprinting candidates… {stage2_done:,} / {stage2_total:,}",
-                            stage2_done,
-                            stage2_total,
+                    futures.append(pool.submit(_stage2_worker, "large", inode, size, entries[0][0]))
+                for inode, (size, entries) in small_inode_entries.items():
+                    if self.cancelled.is_set():
+                        break
+                    futures.append(pool.submit(_stage2_worker, "small", inode, size, entries[0][0]))
+
+                for future in as_completed(futures):
+                    if self.cancelled.is_set():
+                        for pending in futures:
+                            pending.cancel()
+                        break
+                    kind, inode, size, digest, had_error = future.result()
+                    if kind == "large":
+                        entries = large_inode_entries[inode][1]
+                        work_bytes = min(size, SMALL_FILE_LIMIT)
+                    else:
+                        entries = small_inode_entries[inode][1]
+                        work_bytes = size
+
+                    stage2_bytes_done += work_bytes
+                    stage2_done += len(entries)
+
+                    if had_error:
+                        unreadable += len(entries)
+                    elif digest is not None:
+                        if kind == "large":
+                            inode_partial_hash[inode] = digest
+                            partial_buckets[(size, digest)].extend(entries)
+                        else:
+                            inode_full_hash[inode] = digest
+                            confirmed_by_key[(size, digest)].extend(entries)
+
+                    now = monotonic()
+                    if now - last_report >= 0.08 or stage2_done >= stage2_total:
+                        last_report = now
+                        pct = int(min(100, (stage2_bytes_done * 100) // max(1, stage2_bytes_total)))
+                        self._emit(
+                            ScanProgress(
+                                "fingerprint",
+                                f"Stage 2/3 · Fingerprinting — {pct}% ({stage2_done:,} / {stage2_total:,})",
+                                stage2_done,
+                                stage2_total,
+                                stage2_bytes_done,
+                                stage2_bytes_total,
+                                pct,
+                            )
                         )
-                    )
 
         if self.cancelled.is_set():
             self._emit(ScanComplete([], total_files, total_bytes, unreadable, monotonic() - started, True))
             return
 
-        # Stage 3: Full byte-for-byte SHA-256 verification on large files that matched partial fingerprints.
+        # Stage 3: Multi-core full byte-for-byte SHA-256 verification on large files matching partial fingerprints.
         verify_buckets = [
             (size, files)
             for (size, _partial), files in partial_buckets.items()
@@ -450,49 +516,95 @@ class DuplicateScanner:
         ]
         verify_buckets.sort(key=lambda pair: pair[0] * len(pair[1]), reverse=True)
         verify_total = sum(len(files) for _, files in verify_buckets)
-        verify_done = 0
 
-        if verify_total > 0:
+        verify_inode_entries: dict[tuple[int, int], tuple[int, list[tuple[Path, os.stat_result]]]] = {}
+        for size, files in verify_buckets:
+            for path, info in files:
+                inode = (info.st_dev, info.st_ino)
+                cached_digest = inode_full_hash.get(inode)
+                if cached_digest is not None:
+                    confirmed_by_key[(size, cached_digest)].append((path, info))
+                    continue
+                if inode not in verify_inode_entries:
+                    verify_inode_entries[inode] = (size, [(path, info)])
+                else:
+                    verify_inode_entries[inode][1].append((path, info))
+
+        verify_bytes_total = sum(size for size, _ in verify_inode_entries.values())
+        verify_done = verify_total - sum(len(entries) for _, entries in verify_inode_entries.values())
+        verify_bytes_done = 0
+
+        if verify_inode_entries:
             self._emit(
                 ScanProgress(
                     "verify",
-                    f"Verifying exact byte-for-byte SHA-256 on {verify_total:,} files…",
-                    0,
+                    f"Stage 3/3 · Verifying SHA-256 — 0% (0 B / {format_size(verify_bytes_total)})",
+                    verify_done,
                     verify_total,
+                    0,
+                    verify_bytes_total,
+                    0,
                 )
             )
 
-        for size, files in verify_buckets:
-            if self.cancelled.is_set():
-                break
-            for path, info in files:
-                if self.cancelled.is_set():
-                    break
-                inode = (info.st_dev, info.st_ino)
-                digest = inode_full_hash.get(inode)
-                if digest is None:
-                    try:
-                        digest = _full_sha256(path, self.cancelled)
-                    except OSError:
-                        unreadable += 1
-                        verify_done += 1
-                        continue
-                    if digest is None:
-                        break
-                    inode_full_hash[inode] = digest
-                confirmed_by_key[(size, digest)].append((path, info))
-                verify_done += 1
+            progress_lock = Lock()
+
+            def _report_verify_progress(force: bool = False):
+                nonlocal last_report
                 now = monotonic()
-                if now - last_report >= 0.08:
-                    last_report = now
-                    self._emit(
-                        ScanProgress(
-                            "verify",
-                            f"Verifying exact SHA-256… {verify_done:,} / {verify_total:,}",
-                            verify_done,
-                            verify_total,
-                        )
+                if not force and now - last_report < 0.08:
+                    return
+                last_report = now
+                pct = int(min(100, (verify_bytes_done * 100) // max(1, verify_bytes_total)))
+                self._emit(
+                    ScanProgress(
+                        "verify",
+                        f"Stage 3/3 · Verifying SHA-256 — {pct}% ({format_size(verify_bytes_done)} / {format_size(verify_bytes_total)})",
+                        verify_done,
+                        verify_total,
+                        verify_bytes_done,
+                        verify_bytes_total,
+                        pct,
                     )
+                )
+
+            def _on_chunk(nbytes: int):
+                nonlocal verify_bytes_done
+                with progress_lock:
+                    verify_bytes_done += nbytes
+                    _report_verify_progress(force=False)
+
+            def _stage3_worker(inode: tuple[int, int], size: int, path: Path):
+                if self.cancelled.is_set():
+                    return inode, size, None, False
+                try:
+                    digest = _full_sha256(path, self.cancelled, on_chunk=_on_chunk)
+                    return inode, size, digest, False
+                except OSError:
+                    return inode, size, None, True
+
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = []
+                for inode, (size, entries) in verify_inode_entries.items():
+                    if self.cancelled.is_set():
+                        break
+                    futures.append(pool.submit(_stage3_worker, inode, size, entries[0][0]))
+
+                for future in as_completed(futures):
+                    if self.cancelled.is_set():
+                        for pending in futures:
+                            pending.cancel()
+                        break
+                    inode, size, digest, had_error = future.result()
+                    entries = verify_inode_entries[inode][1]
+                    with progress_lock:
+                        verify_done += len(entries)
+                        if had_error:
+                            unreadable += len(entries)
+                        elif digest is not None:
+                            inode_full_hash[inode] = digest
+                            confirmed_by_key[(size, digest)].extend(entries)
+                        _report_verify_progress(force=(verify_done >= verify_total))
 
         if self.cancelled.is_set():
             self._emit(ScanComplete([], total_files, total_bytes, unreadable, monotonic() - started, True))
@@ -659,9 +771,13 @@ class DuplicatesDialog(QDialog):
         sum_top.setSpacing(8)
         self.summary_label = QLabel("Preparing scan…", self.summary_frame)
         self.summary_label.setObjectName("DupSummary")
+        self.percent_label = QLabel("", self.summary_frame)
+        self.percent_label.setObjectName("DupPercent")
+        self.percent_label.hide()
         self.verify_badge = QLabel("Exact Size + Full SHA-256 Content Match", self.summary_frame)
         self.verify_badge.setObjectName("DupBadge")
         sum_top.addWidget(self.summary_label, 1)
+        sum_top.addWidget(self.percent_label, 0)
         sum_top.addWidget(self.verify_badge, 0)
         sum_layout.addLayout(sum_top)
 
@@ -673,7 +789,7 @@ class DuplicatesDialog(QDialog):
         sum_layout.addWidget(self.progress_bar)
         root.addWidget(self.summary_frame)
 
-        # Toolbar: Filter, Sort, Quick Select, Expand/Collapse
+        # Toolbar: Filter, Keep Policy, Sort, Quick Select, Expand/Collapse
         toolbar_bar = QWidget(self)
         toolbar = QHBoxLayout(toolbar_bar)
         toolbar.setContentsMargins(0, 0, 0, 0)
@@ -684,6 +800,16 @@ class DuplicatesDialog(QDialog):
         self.filter_entry.setClearButtonEnabled(True)
         self.filter_entry.textChanged.connect(self._render_tree)
         toolbar.addWidget(self.filter_entry, 1)
+
+        keep_lbl = QLabel("Keep:", toolbar_bar)
+        keep_lbl.setObjectName("DupMuted")
+        self.keep_combo = QComboBox(toolbar_bar)
+        self.keep_combo.setObjectName("DupCombo")
+        self.keep_combo.addItem("Keep Oldest", "oldest")
+        self.keep_combo.addItem("Keep Newest", "newest")
+        self.keep_combo.currentIndexChanged.connect(self._on_keep_policy_changed)
+        toolbar.addWidget(keep_lbl)
+        toolbar.addWidget(self.keep_combo)
 
         sort_lbl = QLabel("Sort:", toolbar_bar)
         sort_lbl.setObjectName("DupMuted")
@@ -710,7 +836,7 @@ class DuplicatesDialog(QDialog):
             ResponsiveBarController(
                 toolbar_bar,
                 [self.select_dups_btn, self.expand_btn],
-                static_widgets=[sort_lbl, self.sort_combo],
+                static_widgets=[keep_lbl, self.keep_combo, sort_lbl, self.sort_combo],
                 reserve_width=180,
                 spacing=8,
                 margins=0,
@@ -718,14 +844,18 @@ class DuplicatesDialog(QDialog):
             )
         )
 
-        # Grouped Results Tree
+        # Grouped Results Tree (with Skeleton Placeholder while scanning)
         self.table_frame = QFrame(self)
         self.table_frame.setObjectName("DupTableFrame")
         table_layout = QVBoxLayout(self.table_frame)
         table_layout.setContentsMargins(1, 1, 1, 1)
         table_layout.setSpacing(0)
 
-        self.tree = QTreeWidget(self.table_frame)
+        self.results_stack = QStackedWidget(self.table_frame)
+        self.skeleton_placeholder = SkeletonListPlaceholder(rows=10, app=self.browser, parent=self.results_stack)
+        self.results_stack.addWidget(self.skeleton_placeholder)
+
+        self.tree = QTreeWidget(self.results_stack)
         self.tree.setObjectName("DupTree")
         self.tree.setColumnCount(len(self.COLUMNS))
         self.tree.setHeaderLabels(list(self.COLUMNS))
@@ -752,7 +882,8 @@ class DuplicatesDialog(QDialog):
         self.tree.itemDoubleClicked.connect(self._item_double_clicked)
         self.tree.itemExpanded.connect(self._on_item_expanded)
         self.tree.customContextMenuRequested.connect(self._show_context_menu)
-        table_layout.addWidget(self.tree)
+        self.results_stack.addWidget(self.tree)
+        table_layout.addWidget(self.results_stack)
         root.addWidget(self.table_frame, 1)
 
         # Selected-item Verification & Metadata Strip
@@ -821,6 +952,8 @@ class DuplicatesDialog(QDialog):
         QShortcut(QKeySequence("Ctrl+C"), self).activated.connect(self.copy_selected_paths)
         QShortcut(QKeySequence(Qt.Key.Key_Space), self.tree).activated.connect(self.preview_selection)
         QShortcut(QKeySequence("Ctrl+Backspace"), self.tree).activated.connect(self.trash_selection)
+        QShortcut(QKeySequence("Shift+Delete"), self.tree).activated.connect(self.permanently_delete_selection)
+        QShortcut(QKeySequence("Shift+Backspace"), self.tree).activated.connect(self.permanently_delete_selection)
 
     def apply_theme(self):
         c = self.browser.colors
@@ -855,6 +988,12 @@ class DuplicatesDialog(QDialog):
                 color: {c["text"]};
                 font-size: 12px;
                 font-weight: 600;
+                background: transparent;
+            }}
+            #DupPercent {{
+                color: {c["icon"]};
+                font-size: 12px;
+                font-weight: 700;
                 background: transparent;
             }}
             #DupBadge {{
@@ -984,6 +1123,8 @@ class DuplicatesDialog(QDialog):
                 btn.refresh_icon(color)
             except RuntimeError:
                 pass
+        if hasattr(self, "skeleton_placeholder"):
+            self.skeleton_placeholder.update()
         if self.groups:
             self._render_tree()
 
@@ -995,14 +1136,18 @@ class DuplicatesDialog(QDialog):
         self.groups = []
         self.groups_by_hash = {}
         self.tree.clear()
+        self.results_stack.setCurrentIndex(0)
         self.expanded_all = False
         self.expand_btn.setText("Expand All")
         self.expand_btn.setEnabled(False)
+        self.select_dups_btn.setText(self._select_dups_button_text())
         self.select_dups_btn.setEnabled(False)
         self.scan_btn.setText("Stop Scan")
         self.progress_bar.setRange(0, 0)
         self.progress_bar.show()
-        self.summary_label.setText("Scanning folder for exact duplicate files…")
+        self.percent_label.setText("")
+        self.percent_label.hide()
+        self.summary_label.setText("Stage 1/3 · Scanning folder for exact duplicate files…")
         self.details_primary.setText("Comparing exact byte size, partial fingerprints, and full SHA-256 content hashes…")
         self.details_secondary.hide()
         self._selection_changed()
@@ -1038,16 +1183,22 @@ class DuplicatesDialog(QDialog):
 
         if latest_progress is not None and complete is None:
             self.summary_label.setText(latest_progress.message)
-            if latest_progress.total > 0:
-                self.progress_bar.setRange(0, latest_progress.total)
-                self.progress_bar.setValue(min(latest_progress.current, latest_progress.total))
+            if latest_progress.percent is not None:
+                pct = max(0, min(100, int(latest_progress.percent)))
+                self.progress_bar.setRange(0, 100)
+                self.progress_bar.setValue(pct)
+                self.percent_label.setText(f"{pct}%")
+                self.percent_label.show()
             else:
                 self.progress_bar.setRange(0, 0)
+                self.percent_label.hide()
 
         if complete is not None:
             self.scanner = None
             self.poll_timer.stop()
             self.progress_bar.hide()
+            self.percent_label.hide()
+            self.results_stack.setCurrentIndex(1)
             self.scan_btn.setEnabled(True)
             self.scan_btn.setText("Rescan")
             self.scan_meta = (
@@ -1089,6 +1240,21 @@ class DuplicatesDialog(QDialog):
             msg += f"  ·  {unreadable:,} unreadable skipped"
         self.summary_label.setText(msg)
 
+    # ── Keep policy helpers ──────────────────────────────────────────────
+
+    def _keep_policy(self) -> str:
+        return self.keep_combo.currentData() or "oldest"
+
+    def _keep_label(self) -> str:
+        return "Keep Newest" if self._keep_policy() == "newest" else "Keep Oldest"
+
+    def _select_dups_button_text(self) -> str:
+        return f"Select Duplicates ({self._keep_label()})"
+
+    def _on_keep_policy_changed(self):
+        self.select_dups_btn.setText(self._select_dups_button_text())
+        self._render_tree()
+
     # ── Tree rendering & filtering ───────────────────────────────────────
 
     def _sorted_filtered_groups(self) -> list[DuplicateGroup]:
@@ -1125,11 +1291,13 @@ class DuplicatesDialog(QDialog):
         """Lazily populate child file rows for a group when it is expanded."""
         if group_item.childCount() > 0:
             return
-        for copy_idx, entry in enumerate(grp.entries):
+        policy = self._keep_policy()
+        orig_label = "Original (newest)" if policy == "newest" else "Original (oldest)"
+        for copy_idx, entry in enumerate(grp.ordered_entries(policy)):
             is_original = copy_idx == 0
             rel_parent = os.path.dirname(entry.relative_path) or "."
             if is_original:
-                role_label = "Original (oldest)"
+                role_label = orig_label
             elif entry.is_hardlink:
                 role_label = "Duplicate (hard link)"
             else:
@@ -1172,7 +1340,7 @@ class DuplicatesDialog(QDialog):
     def _clear_lazy_selection(self):
         if self._lazy_selected_entries:
             self._lazy_selected_entries = []
-            self.select_dups_btn.setText("Select Duplicates (Keep Oldest)")
+            self.select_dups_btn.setText(self._select_dups_button_text())
 
     def _render_tree(self):
         self.tree.blockSignals(True)
@@ -1309,7 +1477,7 @@ class DuplicatesDialog(QDialog):
         return paths
 
     def select_all_duplicates(self):
-        """Select every duplicate copy in all visible groups, keeping the oldest copy unselected.
+        """Select every duplicate copy in all visible groups, keeping the policy-selected copy unselected.
 
         For large sets (> LAZY_SELECT_THRESHOLD), uses lazy logical selection so thousands of
         groups are never expanded or selected in Qt at once.
@@ -1319,10 +1487,11 @@ class DuplicatesDialog(QDialog):
             self._selection_changed()
             return
 
+        policy = self._keep_policy()
         dup_entries: list[DuplicateEntry] = [
             entry
             for grp in self._visible_groups
-            for entry in grp.entries[1:]
+            for entry in grp.ordered_entries(policy)[1:]
         ]
         if not dup_entries:
             return
@@ -1353,17 +1522,25 @@ class DuplicatesDialog(QDialog):
         self.tree.blockSignals(False)
         self._selection_changed()
 
-    def _select_group_duplicates(self, group_item: QTreeWidgetItem):
+    def _select_group_duplicates(self, group_item: QTreeWidgetItem, policy: str | None = None):
         self._clear_lazy_selection()
         self.tree.blockSignals(True)
         self.tree.clearSelection()
         grp = self.groups_by_hash.get(group_item.data(0, ROLE_GROUP_HASH))
+        keep_path: str | None = None
         if grp is not None:
             self._populate_group_children(group_item, grp)
+            if policy is not None:
+                ordered = grp.ordered_entries(policy)
+                if ordered:
+                    keep_path = str(ordered[0].path)
         group_item.setExpanded(True)
         for j in range(group_item.childCount()):
             child = group_item.child(j)
-            if not child.data(0, ROLE_IS_ORIGINAL):
+            if keep_path is not None:
+                if child.data(0, ROLE_FILE_PATH) != keep_path:
+                    child.setSelected(True)
+            elif not child.data(0, ROLE_IS_ORIGINAL):
                 child.setSelected(True)
         self.tree.blockSignals(False)
         self._selection_changed()
@@ -1415,8 +1592,9 @@ class DuplicatesDialog(QDialog):
             self.preview_btn.setEnabled(False)
             self.open_folder_btn.setEnabled(False)
             self.trash_btn.setEnabled(True)
+            kept_word = "newest" if self._keep_policy() == "newest" else "oldest"
             self.status_label.setText(
-                f"{cnt:,} duplicate files queued (lazy batch mode — oldest copy kept in each group)  ·  {format_size(sel_bytes)}"
+                f"{cnt:,} duplicate files queued (lazy batch mode — {kept_word} copy kept in each group)  ·  {format_size(sel_bytes)}"
             )
             self.details_primary.setText(
                 f"Lazy selection ready: {cnt:,} extra copies ({format_size(sel_bytes)}) will be moved to Trash in safe batches."
@@ -1447,7 +1625,7 @@ class DuplicatesDialog(QDialog):
                 grp = self.groups_by_hash.get(it.data(0, ROLE_GROUP_HASH))
                 total_copies += grp.count if grp is not None else it.childCount()
             self.status_label.setText(
-                f"{len(group_items):,} {'group' if len(group_items) == 1 else 'groups'} selected ({total_copies:,} files)  ·  Select individual copies or use “Select Duplicates (Keep Oldest)” to trash"
+                f"{len(group_items):,} {'group' if len(group_items) == 1 else 'groups'} selected ({total_copies:,} files)  ·  Select individual copies or use “{self._select_dups_button_text()}” to trash"
             )
         else:
             shown = self.tree.topLevelItemCount()
@@ -1548,6 +1726,53 @@ class DuplicatesDialog(QDialog):
         if sha:
             QApplication.clipboard().setText(sha)
 
+    def permanently_delete_selection(self):
+        if self._lazy_selected_entries:
+            paths = [e.path for e in self._lazy_selected_entries]
+        else:
+            file_items = self._selected_file_items()
+            if not file_items:
+                return
+            paths = [Path(it.data(0, ROLE_FILE_PATH)) for it in file_items if it.data(0, ROLE_FILE_PATH)]
+        if not paths:
+            return
+
+        removed = set(paths)
+
+        def on_done():
+            self._clear_lazy_selection()
+            updated_groups: list[DuplicateGroup] = []
+            for grp in self.groups:
+                remaining = [e for e in grp.entries if e.path not in removed]
+                if len(remaining) >= 2:
+                    seen: set[tuple[int, int]] = set()
+                    rebuilt: list[DuplicateEntry] = []
+                    for e in remaining:
+                        is_hl = e.inode in seen
+                        seen.add(e.inode)
+                        rebuilt.append(
+                            DuplicateEntry(
+                                path=e.path,
+                                relative_path=e.relative_path,
+                                name=e.name,
+                                size=e.size,
+                                allocated_bytes=e.allocated_bytes,
+                                modified=e.modified,
+                                created=e.created,
+                                inode=e.inode,
+                                is_hardlink=is_hl,
+                            )
+                        )
+                    updated_groups.append(
+                        DuplicateGroup(size=grp.size, sha256=grp.sha256, kind=grp.kind, entries=rebuilt)
+                    )
+            self.groups = updated_groups
+            self.groups_by_hash = {g.sha256: g for g in self.groups}
+            self._update_summary()
+            self._render_tree()
+
+        self.browser.permanently_delete_paths(paths, parent=self, on_done=on_done)
+
     def trash_selection(self):
         if self._lazy_selected_entries:
             paths = [e.path for e in self._lazy_selected_entries]
@@ -1633,8 +1858,11 @@ class DuplicatesDialog(QDialog):
         ntype = item.data(0, ROLE_NODE_TYPE)
 
         if ntype == "group":
-            act_sel_dups = menu.addAction("Select Duplicate Copies (Keep Oldest)")
-            act_sel_dups.triggered.connect(lambda: self._select_group_duplicates(item))
+            act_sel_oldest = menu.addAction("Select Duplicate Copies (Keep Oldest)")
+            act_sel_oldest.triggered.connect(lambda: self._select_group_duplicates(item, "oldest"))
+
+            act_sel_newest = menu.addAction("Select Duplicate Copies (Keep Newest)")
+            act_sel_newest.triggered.connect(lambda: self._select_group_duplicates(item, "newest"))
 
             act_preview = menu.addAction("Preview File")
             act_preview.triggered.connect(self.preview_selection)
@@ -1668,6 +1896,8 @@ class DuplicatesDialog(QDialog):
             menu.addSeparator()
             act_trash = menu.addAction("Move to Trash")
             act_trash.triggered.connect(self.trash_selection)
+            act_perm = menu.addAction("Delete Permanently…")
+            act_perm.triggered.connect(self.permanently_delete_selection)
 
         menu.exec(self.tree.viewport().mapToGlobal(pos))
 
