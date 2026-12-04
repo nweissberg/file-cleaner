@@ -1,0 +1,153 @@
+name: Release Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.1.0)"
+        required: true
+        default: "v1.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set release tag and version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart("v")
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Download imaginy-static.tar.gz from private release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "${{ steps.meta.outputs.tag }}" -p "imaginy-static.tar.gz" -D .
+          if (-not (Test-Path "imaginy-static.tar.gz")) {
+            Write-Error "imaginy-static.tar.gz is missing from release ${{ steps.meta.outputs.tag }}. Upload it from the build Mac first."
+            exit 1
+          }
+          New-Item -ItemType Directory -Force -Path imaginy-static | Out-Null
+          tar -xzf imaginy-static.tar.gz -C imaginy-static
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r packaging/requirements-windows.txt
+
+      - name: Build native Model Import
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build/assimp-src | Out-Null
+          tar -xzf native/vendor/assimp-6.0.6-source.tar.gz -C build/assimp-src
+          cmake -S native -B build/model-import -DASSIMP_SOURCE_DIR="$PWD/build/assimp-src/assimp-6.0.6"
+          cmake --build build/model-import --config Release --parallel
+
+      - name: Build PyInstaller bundles
+        shell: pwsh
+        env:
+          IMAGINY_STATIC_DIR: ${{ github.workspace }}\imaginy-static
+          MODEL_IMPORT_BIN: ${{ github.workspace }}\build\model-import\Release\Model Import.exe
+        run: |
+          pyinstaller --noconfirm packaging/file_cleaner.spec
+          pyinstaller --noconfirm packaging/imaginy_preview.spec
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          iscc /DAppVersion=${{ steps.meta.outputs.version }} packaging/windows/file_cleaner.iss
+
+      - name: Upload Windows installer to Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ steps.meta.outputs.tag }}" "dist/File Cleaner Setup.exe" --clobber
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set release tag and version
+        id: meta
+        run: |
+          TAG="${{ inputs.tag }}"
+          if [[ -z "$TAG" ]]; then TAG="${{ github.ref_name }}"; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download imaginy-static.tar.gz from private release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "${{ steps.meta.outputs.tag }}" -p "imaginy-static.tar.gz" -D .
+          if [[ ! -f imaginy-static.tar.gz ]]; then
+            echo "imaginy-static.tar.gz is missing from release ${{ steps.meta.outputs.tag }}. Upload it from the build Mac first." >&2
+            exit 1
+          fi
+          mkdir -p imaginy-static
+          tar -xzf imaginy-static.tar.gz -C imaginy-static
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake build-essential zlib1g-dev \
+            libgirepository1.0-dev libcairo2-dev gir1.2-webkit2-4.1 \
+            libsecret-tools libfuse2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r packaging/requirements-linux.txt
+
+      - name: Build native Model Import
+        run: |
+          mkdir -p build/assimp-src
+          tar -xzf native/vendor/assimp-6.0.6-source.tar.gz -C build/assimp-src
+          cmake -S native -B build/model-import -DCMAKE_BUILD_TYPE=Release -DASSIMP_SOURCE_DIR="$PWD/build/assimp-src/assimp-6.0.6"
+          cmake --build build/model-import --parallel
+
+      - name: Build PyInstaller bundles
+        env:
+          IMAGINY_STATIC_DIR: ${{ github.workspace }}/imaginy-static
+          MODEL_IMPORT_BIN: ${{ github.workspace }}/build/model-import/Model Import
+        run: |
+          pyinstaller --noconfirm packaging/file_cleaner.spec
+          pyinstaller --noconfirm packaging/imaginy_preview.spec
+
+      - name: Build .deb and AppImage
+        run: |
+          chmod +x packaging/linux/build_linux_packages.sh
+          ./packaging/linux/build_linux_packages.sh "${{ steps.meta.outputs.version }}"
+
+      - name: Upload Linux installers to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ steps.meta.outputs.tag }}" \
+            "dist/file-cleaner_${{ steps.meta.outputs.version }}_amd64.deb" \
+            "dist/File Cleaner.AppImage" \
+            --clobber

@@ -1,0 +1,25 @@
+# macOS build artifacts & metadata
+.DS_Store
+**/.DS_Store
+release/*.dmg
+**/_CodeSignature/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Cross-platform packaging outputs
+build/
+dist/
+packaging/build/
+packaging/dist/
+*.spec.bak
+*.deb
+*.AppImage
+*.exe
+imaginy-static/
+imaginy-static.tar.gz
+
+# Python environments
+.venv/
+venv/
+*.egg-info/

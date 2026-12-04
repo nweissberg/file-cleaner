@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleDisplayName</key><string>File Cleaner</string>
+    <key>CFBundleExecutable</key><string>File Cleaner</string>
+    <key>CFBundleIconFile</key><string>FileCleaner</string>
+    <key>CFBundleIdentifier</key><string>local.nyco3d.file-cleaner</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>File Cleaner</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.1</string>
+    <key>CFBundleVersion</key><string>2</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>NSCameraUsageDescription</key><string>File Cleaner’s built-in browser uses the camera for web video calls.</string>
+    <key>NSMicrophoneUsageDescription</key><string>File Cleaner’s built-in browser uses the microphone for web voice and video calls.</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
