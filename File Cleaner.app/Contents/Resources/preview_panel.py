@@ -71,6 +71,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSplitter,
     QStackedWidget,
@@ -1251,6 +1252,7 @@ class _GridTile(QFrame):
         }.get(self.tile_kind, "generic")
 
         self.setObjectName("PreviewGridTile")
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         size_hint = f" · {format_size(item.size.bytes)}" if (item is not None and item.size.bytes is not None) else ""
         self._default_tooltip = f"{path.name}{size_hint}\nDouble-click to open solo"
         self.setToolTip(self._default_tooltip)
@@ -1317,6 +1319,7 @@ class _GridTile(QFrame):
         self._poster_label = None
         self.play_btn = None
         self.mute_btn = None
+        self.tracks_btn = None
         while self._layout.count():
             child = self._layout.takeAt(0)
             if child.widget() is not None:
@@ -1953,8 +1956,8 @@ class _GridTile(QFrame):
         if self.image_widget is not None:
             self.image_widget.show_pixmap(pixmap)
 
-    def set_tile_size(self, width: int, height: int):
-        self.setFixedSize(width, height)
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
         if self._poster_label is not None and not self.media_active:
             self._refresh_poster_pixmap()
 
@@ -2046,6 +2049,9 @@ class _MultiPreviewGrid(QScrollArea):
         self._grid = QGridLayout(self._grid_host)
         self._grid.setContentsMargins(0, 0, 0, 0)
         self._grid.setSpacing(3)
+        # Keep mounted rows together while the scroll area reserves space for later batches.
+        self._grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._grid.setColumnStretch(0, 1)
         self._outer.addWidget(self._grid_host)
 
         self._overflow_label = QLabel("", self._container)
@@ -2202,15 +2208,7 @@ class _MultiPreviewGrid(QScrollArea):
         self._mounted_count = 0
         self._baseline_rss_bytes = _process_memory_bytes(force=True)
 
-        vp = self.viewport().size()
-        cols, tile_w, tile_h = self._compute_layout_for_entries(self._pending_entries, vp.width(), vp.height())
-        self._cols = max(1, cols)
-        self._tile_w = max(1, tile_w)
-        self._tile_h = max(1, tile_h)
-        total_rows = math.ceil(len(self._pending_entries) / self._cols) if self._pending_entries else 0
-        gap = self._grid.spacing()
-        if total_rows > 0:
-            self._grid_host.setMinimumHeight(total_rows * self._tile_h + max(0, total_rows - 1) * gap)
+        self._relayout()
 
         self.verticalScrollBar().setValue(0)
         # Mount first screenful immediately so skeletons appear on frame 1, then stream the rest.
@@ -2221,8 +2219,7 @@ class _MultiPreviewGrid(QScrollArea):
 
     def _mount_chunk(self, limit: int):
         end = min(len(self._pending_entries), self._mounted_count + limit)
-        cols = max(1, self._cols)
-        tile_w, tile_h = self._tile_w, self._tile_h
+        cols = self._cols
         for idx in range(self._mounted_count, end):
             path, item, is_dir_hint = self._pending_entries[idx]
             tile = _GridTile(
@@ -2241,9 +2238,9 @@ class _MultiPreviewGrid(QScrollArea):
                 is_dir_hint=is_dir_hint,
                 parent=self._grid_host,
             )
-            tile.set_tile_size(tile_w, tile_h)
+            tile.setFixedHeight(self._tile_h)
             self._tiles.append(tile)
-            self._grid.addWidget(tile, idx // cols, idx % cols, Qt.AlignmentFlag.AlignCenter)
+            self._grid.addWidget(tile, idx // cols, idx % cols)
         self._mounted_count = end
 
     def _mount_next_chunk(self):
@@ -2266,8 +2263,9 @@ class _MultiPreviewGrid(QScrollArea):
         if count == 0:
             return 1, 120, 120
         gap = self._grid.spacing()
-        usable_w = max(120, avail_w - 4)
-        usable_h = max(120, avail_h - 4)
+        margins = self._outer.contentsMargins()
+        usable_w = max(1, avail_w - margins.left() - margins.right())
+        usable_h = max(120, avail_h - margins.top() - margins.bottom())
         has_interactive = any(
             (p.suffix.lower() in VIDEO_EXTENSIONS or p.suffix.lower() in AUDIO_EXTENSIONS or is_fast_imaginy_3d_path(p))
             for p, _item, _is_dir in entries[:48]
@@ -2294,7 +2292,8 @@ class _MultiPreviewGrid(QScrollArea):
             cols, tile_w, tile_h = best
         else:
             target_w = 148 if has_interactive else 112
-            cols = max(2, min(max_cols_by_width, (usable_w + gap) // (target_w + gap)))
+            target_cols = max(2, (usable_w + gap) // (target_w + gap))
+            cols = min(count, max_cols_by_width, target_cols)
             tile_w = (usable_w - gap * (cols - 1)) // cols
             tile_h = max(108 if has_interactive else 92, int(tile_w * 0.95))
 
@@ -2303,7 +2302,8 @@ class _MultiPreviewGrid(QScrollArea):
             tile_w = min(usable_w, max(min(min_tile_w, tile_w), round(tile_w * scale)))
             tile_h = max(min(min_tile_h, tile_h), round(tile_h * scale))
             cols = max(1, min(count, (usable_w + gap) // (tile_w + gap)))
-        return cols, tile_w, tile_h
+        stretched_width = math.ceil((usable_w - gap * (cols - 1)) / cols)
+        return cols, stretched_width, tile_h
 
     def set_zoom_level(self, level: int):
         level = max(-3, min(3, level))
@@ -2314,24 +2314,28 @@ class _MultiPreviewGrid(QScrollArea):
         self._schedule_viewport_sync()
 
     def _relayout(self):
-        total = max(len(self._tiles), len(self._pending_entries))
+        total = len(self._pending_entries)
         if not total:
             return
         vp = self.viewport().size()
         cols, tile_w, tile_h = self._compute_layout_for_entries(self._pending_entries, vp.width(), vp.height())
-        if cols == self._cols and tile_w == self._tile_w and tile_h == self._tile_h and self._grid.count() == len(self._tiles):
-            return
-        self._cols = max(1, cols)
-        self._tile_w = max(1, tile_w)
-        self._tile_h = max(1, tile_h)
-        total_rows = math.ceil(total / self._cols)
+        self._tile_w = tile_w
+        total_rows = math.ceil(total / cols)
         gap = self._grid.spacing()
-        self._grid_host.setMinimumHeight(total_rows * self._tile_h + max(0, total_rows - 1) * gap)
-        while self._grid.count():
-            self._grid.takeAt(0)
-        for idx, tile in enumerate(self._tiles):
-            tile.set_tile_size(tile_w, tile_h)
-            self._grid.addWidget(tile, idx // cols, idx % cols, Qt.AlignmentFlag.AlignCenter)
+        self._grid_host.setMinimumHeight(total_rows * tile_h + (total_rows - 1) * gap)
+
+        if tile_h != self._tile_h:
+            self._tile_h = tile_h
+            for tile in self._tiles:
+                tile.setFixedHeight(tile_h)
+        if cols != self._cols:
+            for col in range(max(cols, self._cols)):
+                self._grid.setColumnStretch(col, int(col < cols))
+            self._cols = cols
+            while self._grid.count():
+                self._grid.takeAt(0)
+            for idx, tile in enumerate(self._tiles):
+                self._grid.addWidget(tile, idx // cols, idx % cols)
 
     def _schedule_viewport_sync(self, *_args):
         if self._tiles:

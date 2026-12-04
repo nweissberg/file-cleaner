@@ -105,7 +105,6 @@ from scan_cache import APP_ID, read_json, write_json
 from platform_utils import (
     open_path as _platform_open_path,
     open_url as _platform_open_url,
-    reveal_in_file_manager as _platform_reveal_in_file_manager,
 )
 from browser_mcp_bridge import (
     AICursorOverlay,
@@ -1840,7 +1839,12 @@ class ChromiumBrowserWidget(QWidget):
         dl_row.setSpacing(8)
         self.dl_label = QLabel("", self.download_bar)
         self.dl_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.dl_reveal_btn = ResponsiveButton("Reveal in Finder", icon_name="finder", parent=self.download_bar, icon_size=13, compact_width=28, text_padding=20)
+        self.dl_reveal_btn = ResponsiveButton(
+            "Reveal File", icon_name="folder", parent=self.download_bar,
+            icon_size=13, compact_width=28, text_padding=20,
+        )
+        self.dl_reveal_btn.setToolTip("Reveal in File Browser")
+        self.dl_reveal_btn.setAccessibleName("Reveal in File Browser")
         self.dl_reveal_btn.setProperty("role", "browser_pill")
         self.dl_reveal_btn.clicked.connect(self._reveal_last_download)
         self.dl_reveal_btn.hide()
@@ -3033,6 +3037,8 @@ class ChromiumBrowserWidget(QWidget):
         return False
 
     def _handle_escape(self) -> None:
+        if pointer_lock_controller().unlock_if_held():
+            return
         if hasattr(self, "ai_control") and self.ai_control.state == "ai":
             self.ai_control.reclaim_control("escape_key")
             return
@@ -3946,12 +3952,11 @@ class ChromiumBrowserWidget(QWidget):
                         WhatsAppVideoDialog(path, self).open()
                     if hasattr(self.app, "notify") and NotificationAction is not None:
                         def _reveal(p=path):
-                            if p.exists():
-                                _platform_reveal_in_file_manager(p)
+                            self._reveal_download(p)
 
-                        def _open_file(p=path):
+                        def _preview(p=path):
                             if p.exists():
-                                _platform_open_path(p)
+                                self.app.preview_external_file(p)
 
                         size_str = ""
                         try:
@@ -3972,8 +3977,8 @@ class ChromiumBrowserWidget(QWidget):
                             origin="app://file-cleaner/downloads",
                             file_path=path,
                             actions=[
-                                NotificationAction("reveal", "Show in Finder", callback=_reveal, primary=True),
-                                NotificationAction("open", "Open", callback=_open_file),
+                                NotificationAction("reveal", "Reveal File", callback=_reveal, primary=True),
+                                NotificationAction("open", "Preview", callback=_preview),
                             ],
                             on_click=_reveal,
                         )
@@ -4022,8 +4027,12 @@ class ChromiumBrowserWidget(QWidget):
         download.accept()
 
     def _reveal_last_download(self) -> None:
-        if self._last_download_path is not None and self._last_download_path.exists():
-            _platform_reveal_in_file_manager(self._last_download_path)
+        if self._last_download_path is not None:
+            self._reveal_download(self._last_download_path)
+
+    def _reveal_download(self, path: Path) -> None:
+        if path.exists():
+            self.app.reveal_in_browser(path)
 
     def _set_web_fullscreen(self, enabled: bool) -> None:
         win = self.window()

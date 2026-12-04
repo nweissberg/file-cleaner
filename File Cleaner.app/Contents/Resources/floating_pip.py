@@ -936,6 +936,9 @@ class FloatingPiPWindow(QFrame):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        watch = getattr(self.app, "_watch_nav_window", None)
+        if callable(watch):
+            watch(self)
         if not self._macos_floating_applied:
             _configure_macos_floating(self)
             self._macos_floating_applied = True

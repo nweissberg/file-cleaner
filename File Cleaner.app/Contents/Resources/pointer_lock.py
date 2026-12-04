@@ -33,7 +33,10 @@ _UNLOCK_SIGNAL = "__FC_PL_UNLOCK__"
 _SCRIPT_NAME = "file_cleaner_pointer_lock"
 
 # NSEventType: moved=5, leftDragged=6, rightDragged=7, otherDragged=27
-_MOUSE_MOVE_MASK = (1 << 5) | (1 << 6) | (1 << 7) | (1 << 27)
+# Mouse moved/dragged plus keyDown so Escape can drop the capture.
+_CAPTURE_EVENT_MASK = (1 << 5) | (1 << 6) | (1 << 7) | (1 << 27) | (1 << 10)
+_KEY_DOWN = 10
+_ESCAPE_KEY_CODE = 53
 
 POINTER_LOCK_JS = r"""
 (() => {
@@ -329,6 +332,12 @@ class MacPointerLock(QObject):
         if locked and page is not None:
             self._js(page, "forceUnlock")
 
+    def unlock_if_held(self) -> bool:
+        if not self._locked:
+            return False
+        self.unlock()
+        return True
+
     def unlock_if_page(self, page) -> None:
         if page is not None and page is self._page:
             self.unlock()
@@ -403,7 +412,7 @@ class MacPointerLock(QObject):
             return self._monitor is not None
         try:
             self._monitor = self._ns_event.addLocalMonitorForEventsMatchingMask_handler_(
-                _MOUSE_MOVE_MASK,
+                _CAPTURE_EVENT_MASK,
                 self._on_mouse,
             )
         except Exception:
@@ -422,6 +431,10 @@ class MacPointerLock(QObject):
 
     def _on_mouse(self, event):
         try:
+            if int(event.type()) == _KEY_DOWN:
+                if self._locked and int(event.keyCode()) == _ESCAPE_KEY_CODE:
+                    QTimer.singleShot(0, self.unlock)
+                return event
             if self._locked:
                 dx = float(event.deltaX())
                 dy = float(event.deltaY())

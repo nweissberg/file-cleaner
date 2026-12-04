@@ -51,6 +51,7 @@ from PySide6.QtGui import (
     QPixmap,
     QPolygonF,
     QShortcut,
+    QWindow,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -3279,7 +3280,14 @@ class FileCleaner(QMainWindow):
     def showEvent(self, event):
         super().showEvent(event)
         # Catch mouse buttons before widget dispatch without filtering preview internals.
-        self.windowHandle().installEventFilter(self)
+        self._watch_nav_window(self)
+
+    def _watch_nav_window(self, widget) -> None:
+        handle = widget.windowHandle() if widget is not None else None
+        if handle is None or handle.property("_fcNavFilter"):
+            return
+        handle.setProperty("_fcNavFilter", True)
+        handle.installEventFilter(self)
 
     def eventFilter(self, obj, event):
         event_type = event.type()
@@ -3288,19 +3296,26 @@ class FileCleaner(QMainWindow):
             self._fill_table_width()
         if (
             event_type in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease)
-            and obj is self.windowHandle()
+            and isinstance(obj, QWindow)
             and not self.closing
             and self.qt_app.activePopupWidget() is None
         ):
             button = event.button()
             if button in (Qt.MouseButton.BackButton, Qt.MouseButton.ForwardButton):
                 if event_type == QEvent.Type.MouseButtonPress:
-                    self.navigate_back_or_forward(-1 if button == Qt.MouseButton.BackButton else 1)
+                    self.navigate_back_or_forward(
+                        -1 if button == Qt.MouseButton.BackButton else 1,
+                        at_cursor=True,
+                    )
                 return True
         return super().eventFilter(obj, event)
 
-    def navigate_back_or_forward(self, direction):
-        """Route mouse/keyboard Back & Forward to expanded PreviewPanel first, then Finder history."""
+    def navigate_back_or_forward(self, direction, at_cursor=False):
+        """Route Back & Forward. Mouse buttons follow the cursor; keys prefer the preview."""
+        if at_cursor:
+            if not self._navigate_surface_at_cursor(direction):
+                self.go_history(direction)
+            return
         panel = self.preview_panel
         if panel is not None and panel.isVisible():
             if direction < 0 and panel.can_go_back():
@@ -3312,6 +3327,91 @@ class FileCleaner(QMainWindow):
                     panel.go_forward()
                     return
         self.go_history(direction)
+
+    def _navigate_surface_at_cursor(self, direction: int) -> bool:
+        """Mouse back/forward follows the widget under the cursor. True consumes the click."""
+        pos = QCursor.pos()
+        widget = QApplication.widgetAt(pos)
+        while widget is not None:
+            handled = self._navigate_widget(widget, direction)
+            if handled is not None:
+                return handled
+            widget = widget.parentWidget()
+        for candidate in self._nav_geometry_candidates():
+            if candidate is None or not candidate.isVisible():
+                continue
+            try:
+                inside = candidate.rect().contains(candidate.mapFromGlobal(pos))
+            except RuntimeError:
+                continue
+            if not inside:
+                continue
+            handled = self._navigate_widget(candidate, direction)
+            if handled is not None:
+                return handled
+        return False
+
+    def _nav_geometry_candidates(self):
+        browser = getattr(getattr(self, "browser_panel", None), "web_browser", None)
+        if browser is not None:
+            yield from browser._pip_windows.values()
+        terminal = getattr(self, "terminal_panel", None)
+        if terminal is not None:
+            yield from getattr(terminal, "_pip_windows", {}).values()
+        for _tab, pip, _view in getattr(self, "_file_tab_pip_windows", {}).values():
+            yield pip
+        yield getattr(self, "_preview_pip_window", None)
+        yield browser
+        yield terminal
+        yield getattr(self, "preview_panel", None)
+
+    def _navigate_widget(self, widget, direction: int):
+        """True if this widget owns the button. None keeps walking up."""
+        if isinstance(widget, FloatingFileTabView):
+            if direction < 0:
+                widget.go_back()
+            else:
+                widget.go_forward()
+            return True
+        if isinstance(widget, TerminalDrawerPanel) or widget.__class__.__name__ in {
+            "_TerminalSession",
+            "_TerminalCanvas",
+            "_TerminalFavorites",
+        }:
+            return True
+        if isinstance(widget, ChromiumBrowserWidget):
+            if direction < 0:
+                widget.go_back()
+            else:
+                widget.go_forward()
+            return True
+        if isinstance(widget, PreviewPanel):
+            if direction < 0:
+                widget.go_back()
+            else:
+                widget.go_forward()
+            return True
+        if isinstance(widget, FloatingPiPWindow):
+            return self._navigate_pip_window(widget, direction)
+        return None
+
+    def _navigate_pip_window(self, window, direction: int) -> bool:
+        tab = getattr(window, "tab", None)
+        view = getattr(tab, "view", None) if tab is not None else None
+        history_fn = getattr(view, "history", None)
+        if callable(history_fn):
+            hist = history_fn()
+            if direction < 0 and hist.canGoBack():
+                view.back()
+            elif direction > 0 and hist.canGoForward():
+                view.forward()
+            return True
+        content = window.content_widget
+        if isinstance(content, (FloatingFileTabView, PreviewPanel, ChromiumBrowserWidget)):
+            return self._navigate_widget(content, direction) is not False
+        if content is not None and content.__class__.__name__.startswith("_Terminal"):
+            return True
+        return True
 
     def _bind_shortcuts(self):
         shortcuts = (
@@ -6647,17 +6747,25 @@ class FileCleaner(QMainWindow):
         parent = target.parent
         self.raise_()
         self.activateWindow()
-        if self.path == parent:
-            row = self.rows.get(target.name)
-            if row is not None:
-                self.tree.clearSelection()
-                row.setSelected(True)
-                self.tree.setCurrentItem(row)
-                self.tree.scrollToItem(row)
-                self.tree.setFocus()
-                return
-        self.pending_select_name = target.name
-        self.navigate(parent)
+        changing_folder = self.path != parent
+        if changing_folder:
+            self.pending_select_name = target.name
+            self.navigate(parent)
+        if self.filter_entry.text().casefold() not in target.name.casefold():
+            self.clear_filter()
+        if changing_folder:
+            return
+
+        row = self.rows.get(target.name)
+        if row is None:
+            self.pending_select_name = target.name
+            self.navigate(parent, force=True)
+            return
+        self.tree.clearSelection()
+        row.setSelected(True)
+        self.tree.setCurrentItem(row)
+        self.tree.scrollToItem(row)
+        self.tree.setFocus()
 
     def _is_cut_path(self, path: Path) -> bool:
         clip = self._file_clipboard
