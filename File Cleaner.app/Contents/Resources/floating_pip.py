@@ -21,9 +21,12 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (
+    QAbstractAnimation,
+    QEasingCurve,
     QEvent,
     QMimeData,
     QPoint,
+    QPropertyAnimation,
     QRect,
     QRectF,
     QSize,
@@ -369,6 +372,8 @@ class FloatingPiPWindow(QFrame):
         self._resize_start_geom: QRect | None = None
         self._resize_start_global: QPoint | None = None
         self._macos_floating_applied = False
+        self._geom_anim: QPropertyAnimation | None = None
+        self._geom_anim_gen = 0
 
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -580,10 +585,10 @@ class FloatingPiPWindow(QFrame):
         want_mini = apply_mini and (state.get("mini") is True)
         if want_mini and not self._mini_mode:
             self.setGeometry(x, y, exp_w, exp_h)
-            self.toggle_mini_mode()
+            self.toggle_mini_mode(animate=False)
             self.setGeometry(x, y, self._mini_w, self._mini_h)
         elif not want_mini and self._mini_mode:
-            self.toggle_mini_mode()
+            self.toggle_mini_mode(animate=False)
             self.setGeometry(x, y, exp_w, exp_h)
         else:
             w = self._mini_w if self._mini_mode else exp_w
@@ -601,7 +606,7 @@ class FloatingPiPWindow(QFrame):
             else:
                 self._restore_geom = QRect(x, y, exp_w, exp_h)
             self._maximized = False
-            self.toggle_maximize()
+            self.toggle_maximize(animate=False)
         else:
             self._update_maximize_btn()
         return True
@@ -745,44 +750,69 @@ class FloatingPiPWindow(QFrame):
             btn.setToolTip("Fill the screen")
             btn.setAccessibleName("Fill the screen")
 
-    def toggle_maximize(self) -> None:
-        if self._mini_mode:
-            self.toggle_mini_mode()
-        if self._maximized:
-            self._maximized = False
-            geom = self._restore_geom
-            self._restore_geom = None
-            if geom is not None and geom.isValid():
-                self.setGeometry(geom)
-            self.clamp_to_screen()
-        else:
-            current = self.geometry()
-            self._restore_geom = QRect(current)
-            self._maximized = True
-            screen = QGuiApplication.screenAt(current.center()) or QApplication.primaryScreen()
-            if screen is not None:
-                self.setGeometry(screen.geometry())
-        self._update_maximize_btn()
-        self.raise_()
-        self._notify_state_changed()
+    def _stop_geometry_anim(self) -> None:
+        self._geom_anim_gen += 1
+        anim = self._geom_anim
+        self._geom_anim = None
+        if anim is not None:
+            anim.stop()
 
-    def toggle_mini_mode(self) -> None:
-        if self._maximized:
-            self.toggle_maximize()
-        self._mini_mode = not self._mini_mode
-        self.header.setProperty("mini", "true" if self._mini_mode else "false")
+    def _animate_geometry(
+        self,
+        target: QRect,
+        *,
+        duration: int,
+        easing: QEasingCurve.Type,
+        on_done=None,
+    ) -> None:
+        self._stop_geometry_anim()
+        target = QRect(target)
+        current = QRect(self.geometry())
+        if current == target:
+            if callable(on_done):
+                on_done()
+            return
+        gen = self._geom_anim_gen
+        anim = QPropertyAnimation(self, b"geometry", self)
+        anim.setDuration(duration)
+        anim.setStartValue(current)
+        anim.setEndValue(target)
+        anim.setEasingCurve(QEasingCurve(easing))
+
+        def _finished() -> None:
+            if gen != self._geom_anim_gen:
+                return
+            self._geom_anim = None
+            if callable(on_done):
+                on_done()
+
+        anim.finished.connect(_finished)
+        self._geom_anim = anim
+        anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+
+    def _clamped_rect(self, rect: QRect, *, mini: bool | None = None) -> QRect:
+        bounds = self._screen_rect_for(rect.center())
+        pw, ph = bounds.width(), bounds.height()
+        if pw <= 40 or ph <= 40:
+            return QRect(rect)
+        pad = _SCREEN_PADDING
+        use_mini = self._mini_mode if mini is None else mini
+        w = min(rect.width(), max(self._min_w, pw - pad * 2))
+        h = self._mini_h if use_mini else min(rect.height(), max(self._min_h, ph - pad * 2))
+        min_x = bounds.left() + pad
+        max_x = max(min_x, bounds.left() + pw - w - pad)
+        min_y = bounds.top() + pad
+        max_y = max(min_y, bounds.top() + ph - h - pad)
+        x = max(min_x, min(rect.x(), max_x))
+        y = max(min_y, min(rect.y(), max_y))
+        return QRect(x, y, w, h)
+
+    def _set_mini_layout(self, mini: bool) -> None:
+        self.header.setProperty("mini", "true" if mini else "false")
         self.header.style().unpolish(self.header)
         self.header.style().polish(self.header)
-
-        geom = self.geometry()
-        right_edge = geom.right()
-        bottom_edge = geom.bottom()
-
-        if self._mini_mode:
-            self._expanded_size = (max(self._min_w, geom.width()), max(self._min_h, geom.height()))
+        if mini:
             if self._keep_alive_when_mini:
-                # Keep live web/media widgets 1x1 and visible behind the header so Chromium
-                # never suspends audio playback while leaving no visible bar below.
                 self._root_layout.removeWidget(self.body)
                 if self._content is not None:
                     self._content.setFixedSize(1, 1)
@@ -792,7 +822,6 @@ class FloatingPiPWindow(QFrame):
                 self.header.raise_()
             else:
                 self.body.hide()
-            new_w, new_h = self._mini_w, self._mini_h
             self.mini_btn.setToolTip(self._expand_tooltip)
             self.mini_btn.setAccessibleName(self._expand_tooltip)
         else:
@@ -805,16 +834,101 @@ class FloatingPiPWindow(QFrame):
                 self._root_layout.addWidget(self.body, 1)
             else:
                 self.body.show()
-            new_w, new_h = self._expanded_size
             self.mini_btn.setToolTip(self._mini_tooltip)
             self.mini_btn.setAccessibleName(self._mini_tooltip)
 
-        new_x = right_edge - new_w + 1
-        new_y = bottom_edge - new_h + 1
-        self.setGeometry(new_x, new_y, new_w, new_h)
-        self.clamp_to_screen()
+    def toggle_maximize(self, *, animate: bool = True) -> None:
+        leaving_mini = self._mini_mode
+        if leaving_mini:
+            self._mini_mode = False
+            self._set_mini_layout(False)
+        if self._maximized:
+            self._maximized = False
+            geom = self._restore_geom
+            self._restore_geom = None
+            if geom is None or not geom.isValid():
+                geom = QRect(self.geometry())
+            target = self._clamped_rect(geom, mini=False)
+            duration, easing = 320, QEasingCurve.Type.InOutCubic
+        else:
+            current = self.geometry()
+            if leaving_mini and self._expanded_size:
+                self._restore_geom = QRect(
+                    current.x(),
+                    current.y(),
+                    self._expanded_size[0],
+                    self._expanded_size[1],
+                )
+            else:
+                self._restore_geom = QRect(current)
+            self._maximized = True
+            screen = QGuiApplication.screenAt(current.center()) or QApplication.primaryScreen()
+            target = screen.availableGeometry() if screen is not None else current
+            duration = 420 if leaving_mini else 340
+            easing = QEasingCurve.Type.InOutCubic
+        self._update_maximize_btn()
         self.raise_()
-        self._notify_state_changed()
+
+        def _done() -> None:
+            self._notify_state_changed()
+
+        if animate:
+            self._animate_geometry(target, duration=duration, easing=easing, on_done=_done)
+        else:
+            self.setGeometry(target)
+            _done()
+
+    def toggle_mini_mode(self, *, animate: bool = True) -> None:
+        going_mini = not self._mini_mode
+        geom = QRect(self.geometry())
+        right_edge = geom.right()
+        bottom_edge = geom.bottom()
+        from_max = self._maximized
+
+        if going_mini:
+            if from_max:
+                if self._restore_geom is not None and self._restore_geom.isValid():
+                    self._expanded_size = (
+                        max(self._min_w, self._restore_geom.width()),
+                        max(self._min_h, self._restore_geom.height()),
+                    )
+                else:
+                    self._expanded_size = (max(self._min_w, geom.width()), max(self._min_h, geom.height()))
+                self._maximized = False
+                self._update_maximize_btn()
+            else:
+                self._expanded_size = (max(self._min_w, geom.width()), max(self._min_h, geom.height()))
+            self._mini_mode = True
+            new_w, new_h = self._mini_w, self._mini_h
+            duration = 380 if from_max else 280
+            easing = QEasingCurve.Type.InOutCubic
+        else:
+            self._mini_mode = False
+            self._set_mini_layout(False)
+            new_w, new_h = self._expanded_size
+            duration, easing = 320, QEasingCurve.Type.OutCubic
+
+        target = self._clamped_rect(
+            QRect(right_edge - new_w + 1, bottom_edge - new_h + 1, new_w, new_h),
+            mini=going_mini,
+        )
+        self.raise_()
+
+        def _done() -> None:
+            if going_mini:
+                self._set_mini_layout(True)
+            self._notify_state_changed()
+
+        if animate:
+            self._animate_geometry(target, duration=duration, easing=easing, on_done=_done)
+            if going_mini:
+                self.mini_btn.setToolTip(self._expand_tooltip)
+                self.mini_btn.setAccessibleName(self._expand_tooltip)
+        else:
+            if going_mini:
+                self._set_mini_layout(True)
+            self.setGeometry(target)
+            self._notify_state_changed()
 
     # ------------------------------------------------------------------
     # Positioning, Dragging & 8-Edge Resizing (Standalone Across Screens)
@@ -1111,6 +1225,7 @@ class FloatingPiPWindow(QFrame):
                 return True
             if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 self.raise_()
+                self._stop_geometry_anim()
                 self._drag_press_pos = event.globalPosition().toPoint()
                 self._drag_offset = self._drag_press_pos - self.frameGeometry().topLeft()
                 header.setCursor(Qt.CursorShape.ClosedHandCursor)
@@ -1170,6 +1285,7 @@ class FloatingPiPWindow(QFrame):
         if event.button() == Qt.MouseButton.LeftButton:
             edges = self._hit_resize_edges(event.position().toPoint())
             if edges:
+                self._stop_geometry_anim()
                 self._resize_edges = edges
                 self._resize_start_geom = QRect(self.geometry())
                 self._resize_start_global = event.globalPosition().toPoint()

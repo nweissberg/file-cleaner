@@ -1404,6 +1404,7 @@ class NotificationCenterPopover(QFrame):
         self._glass_border = QColor("#3A3D4A")
         self._glass_alpha = 242
         self._native_glass = False
+        self._glass_view = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 11, 12, 12)
@@ -1471,10 +1472,10 @@ class NotificationCenterPopover(QFrame):
         try:
             from ctypes import c_void_p
             import objc
+            import AppKit
             from AppKit import (
                 NSColor,
                 NSVisualEffectBlendingModeBehindWindow,
-                NSVisualEffectMaterialPopover,
                 NSVisualEffectStateActive,
                 NSVisualEffectView,
             )
@@ -1486,19 +1487,41 @@ class NotificationCenterPopover(QFrame):
             nswindow.setOpaque_(False)
             nswindow.setBackgroundColor_(NSColor.clearColor())
             nswindow.setHasShadow_(True)
-            effect = NSVisualEffectView.alloc().initWithFrame_(nsview.bounds())
-            effect.setAutoresizingMask_(18)  # NSViewWidthSizable | NSViewHeightSizable
-            effect.setMaterial_(NSVisualEffectMaterialPopover)
-            effect.setBlendingMode_(NSVisualEffectBlendingModeBehindWindow)
-            effect.setState_(NSVisualEffectStateActive)
+
+            bounds = nsview.bounds()
+            autoresize = 18  # NSViewWidthSizable | NSViewHeightSizable
+            effect = None
+            glass_cls = getattr(AppKit, "NSGlassEffectView", None)
+            if glass_cls is not None:
+                try:
+                    effect = glass_cls.alloc().initWithFrame_(bounds)
+                    if hasattr(effect, "setCornerRadius_"):
+                        effect.setCornerRadius_(self._corner_radius)
+                except Exception:
+                    effect = None
+            if effect is None:
+                hud = getattr(
+                    AppKit,
+                    "NSVisualEffectMaterialHUDWindow",
+                    getattr(AppKit, "NSVisualEffectMaterialMenu", 13),
+                )
+                effect = NSVisualEffectView.alloc().initWithFrame_(bounds)
+                effect.setMaterial_(hud)
+                effect.setBlendingMode_(NSVisualEffectBlendingModeBehindWindow)
+                effect.setState_(NSVisualEffectStateActive)
+                if hasattr(effect, "setEmphasized_"):
+                    effect.setEmphasized_(True)
+            effect.setAutoresizingMask_(autoresize)
             effect.setWantsLayer_(True)
             layer = effect.layer()
             if layer is not None:
                 layer.setCornerRadius_(self._corner_radius)
                 layer.setMasksToBounds_(True)
             nsview.addSubview_positioned_relativeTo_(effect, -1, None)  # NSWindowBelow
+            self._glass_view = effect
             self._native_glass = True
-            self._glass_alpha = 168 if self.manager.dark_mode else 188
+            self._glass_alpha = 72 if self.manager.dark_mode else 96
+            self.update()
         except Exception:
             self._native_glass = False
 
@@ -1519,11 +1542,18 @@ class NotificationCenterPopover(QFrame):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(fill)
         painter.drawPath(path)
-        sheen = QColor(255, 255, 255, 28 if self.manager.dark_mode else 70)
+        dark = self.manager.dark_mode
+        sheen = QColor(255, 255, 255, 52 if dark else 110)
         painter.setBrush(sheen)
-        painter.drawRoundedRect(QRectF(rect.x(), rect.y(), rect.width(), 22), self._corner_radius, self._corner_radius)
+        painter.drawRoundedRect(
+            QRectF(rect.x(), rect.y(), rect.width(), 28),
+            self._corner_radius,
+            self._corner_radius,
+        )
+        rim = QColor(self._glass_border)
+        rim.setAlpha(140 if dark else 160)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(self._glass_border, 1.0))
+        painter.setPen(QPen(rim, 1.0))
         painter.drawPath(path)
         painter.end()
 
@@ -1534,7 +1564,7 @@ class NotificationCenterPopover(QFrame):
         self._glass_fill = QColor(c["surface"])
         self._glass_border = QColor(c["line"])
         if self._native_glass:
-            self._glass_alpha = 168 if dark else 188
+            self._glass_alpha = 72 if dark else 96
         else:
             self._glass_alpha = 246 if dark else 250
         self.setStyleSheet(f"""

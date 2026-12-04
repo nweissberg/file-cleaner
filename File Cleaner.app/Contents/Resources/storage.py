@@ -135,9 +135,9 @@ class StorageBar(QFrame):
         self.menu_btn.setIconSize(QSize(14, 14))
         self.menu_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.menu_btn.setAutoRaise(True)
-        self.menu_btn.setToolTip("Storage tools")
-        self.menu_btn.setAccessibleName("Storage tools")
-        self.menu_btn.clicked.connect(self._open_menu)
+        self.menu_btn.setToolTip("Find duplicate files — right-click for more tools")
+        self.menu_btn.setAccessibleName("Find duplicate files")
+        self.menu_btn.clicked.connect(self._find_duplicates)
         self.menu_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.menu_btn.customContextMenuRequested.connect(self._open_menu)
 
@@ -155,10 +155,13 @@ class StorageBar(QFrame):
         layout.addWidget(self.track)
         self.apply_theme()
 
-    def _open_menu(self, _pos=None):
+    def _find_duplicates(self) -> None:
+        self.app.find_duplicates(self.app.path)
+
+    def _open_menu(self, pos=None):
         menu = QMenu(self.menu_btn)
         dup = menu.addAction("Find Duplicate Files…")
-        dup.triggered.connect(lambda: self.app.find_duplicates(self.app.path))
+        dup.triggered.connect(self._find_duplicates)
         cache = menu.addAction("Clear Cache & Temporary Memory…")
         cache.triggered.connect(lambda: self.app.open_cache_cleaner())
         menu.addSeparator()
@@ -171,7 +174,8 @@ class StorageBar(QFrame):
                 "Customize Icon & Color…",
                 lambda: customize("toolbar:storage", "Storage tools", "wand", None),
             )
-        menu.exec(self.menu_btn.mapToGlobal(self.menu_btn.rect().bottomLeft()))
+        origin = pos if pos is not None else self.menu_btn.rect().bottomLeft()
+        menu.exec(self.menu_btn.mapToGlobal(origin))
         menu.deleteLater()
 
     def apply_theme(self):
