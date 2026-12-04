@@ -52,6 +52,7 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QRegion,
 )
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
@@ -1395,7 +1396,9 @@ class NotificationCenterPopover(QFrame):
         self.setObjectName("NotifPopover")
         self.setFixedWidth(382)
         self.setMaximumHeight(540)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._corner_radius = 14.0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 11, 12, 12)
@@ -1466,6 +1469,12 @@ class NotificationCenterPopover(QFrame):
         root.addWidget(self.scroll, 1)
 
         self.apply_theme()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        outline = QPainterPath()
+        outline.addRoundedRect(QRectF(self.rect()), self._corner_radius, self._corner_radius)
+        self.setMask(QRegion(outline.toFillPolygon().toPolygon()))
 
     def apply_theme(self) -> None:
         c = self.manager.colors

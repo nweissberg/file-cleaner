@@ -2196,13 +2196,11 @@ class TerminalDrawerPanel(QFrame):
         self.wrap_btn.setEnabled(False)
         self.clear_btn = self._make_hdr_btn("⌫", "Clear Terminal (⌘K)", self._clear_active)
         self.pip_btn = self._make_hdr_btn("", "Pop out active terminal into Picture in Picture", self._pop_out_active_tab)
-        self.ext_btn = self._make_hdr_btn("↗", "Open in macOS Terminal", self._open_active_external)
-        self.hide_btn = self._make_hdr_btn("▾", "Hide Terminal Drawer (keeps shells running)", self._on_hide_requested)
         self.close_btn = self._make_hdr_btn("×", "Close Active Terminal Session (⌘W)", self._close_active_tab, danger=True)
 
         for btn in (
             self.new_btn, self.favorites_btn, self.wrap_btn, self.clear_btn,
-            self.pip_btn, self.ext_btn, self.hide_btn, self.close_btn,
+            self.pip_btn, self.close_btn,
         ):
             h_layout.addWidget(btn)
 
@@ -2406,11 +2404,6 @@ class TerminalDrawerPanel(QFrame):
         if path and path.is_dir():
             from platform_utils import open_in_terminal
             open_in_terminal(path)
-
-    def _open_active_external(self) -> None:
-        s = self.active_session()
-        target = s.cwd if s is not None else (self.app.path or Path.home())
-        self._open_external_terminal(target)
 
     def _select_session(self, session: _TerminalSession) -> None:
         if session not in self._bar_sessions:
