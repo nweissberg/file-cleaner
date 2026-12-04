@@ -2294,7 +2294,10 @@ class NotificationCenterManager(QObject):
         self.history = [it for it in self.history if it.uid != uid]
         self._sync_bell_button()
         if self._popover is not None and self._popover.isVisible():
-            self._popover.refresh_contents()
+            if not self.history:
+                self._popover.hide()
+            else:
+                self._popover.refresh_contents()
 
     def clear_history(self) -> None:
         self.dismiss_all_banners()
@@ -2303,7 +2306,7 @@ class NotificationCenterManager(QObject):
         self.history.clear()
         self._sync_bell_button()
         if self._popover is not None and self._popover.isVisible():
-            self._popover.refresh_contents()
+            self._popover.hide()
 
     def _refresh_timestamps(self) -> None:
         for b in self.visible_banners:

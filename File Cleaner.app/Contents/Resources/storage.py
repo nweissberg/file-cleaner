@@ -157,10 +157,6 @@ class StorageBar(QFrame):
 
     def _open_menu(self, _pos=None):
         menu = QMenu(self.menu_btn)
-        add_icon = getattr(self.app, "_add_sidebar_icon_actions", None)
-        if callable(add_icon):
-            add_icon(menu, "toolbar:storage", "Storage tools", "wand")
-            menu.addSeparator()
         dup = menu.addAction("Find Duplicate Files…")
         dup.triggered.connect(lambda: self.app.find_duplicates(self.app.path))
         cache = menu.addAction("Clear Cache & Temporary Memory…")
@@ -168,6 +164,13 @@ class StorageBar(QFrame):
         menu.addSeparator()
         refresh = menu.addAction("Refresh Disk Space")
         refresh.triggered.connect(lambda: self.update_path(self.app.path))
+        customize = getattr(self.app, "_customize_sidebar_icon", None)
+        if callable(customize):
+            menu.addSeparator()
+            menu.addAction(
+                "Customize Icon & Color…",
+                lambda: customize("toolbar:storage", "Storage tools", "wand", None),
+            )
         menu.exec(self.menu_btn.mapToGlobal(self.menu_btn.rect().bottomLeft()))
         menu.deleteLater()
 
