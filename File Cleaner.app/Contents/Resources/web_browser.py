@@ -1389,7 +1389,8 @@ class _BrowserTab(QWidget):
         self.site_icon_origin: tuple[str, str, int] | None = None
         self.has_playing_dom_media = False
         self.has_dom_media = False
-        self.media_controls_active = False
+        self._audible_confirmed_media = False
+        self._was_playing_media = False
         self._pause_grace_until: float = 0.0
         self._media_state_epoch: int = 0
         self.media_title = ""
@@ -1403,6 +1404,10 @@ class _BrowserTab(QWidget):
         self._vol_hud_timer.setSingleShot(True)
         self._vol_hud_timer.setInterval(1100)
         self._vol_hud_timer.timeout.connect(self._hide_vol_hud)
+        self._media_hide_timer = QTimer(self)
+        self._media_hide_timer.setSingleShot(True)
+        self._media_hide_timer.setInterval(700)
+        self._media_hide_timer.timeout.connect(self._on_media_hide_timeout)
         self.load_progress = 100
         self.is_loading = False
         self.load_epoch = 0
@@ -1544,17 +1549,24 @@ class _BrowserTab(QWidget):
             except Exception:
                 pass
         self.has_playing_dom_media = False
+        self._audible_confirmed_media = False
         self._pause_grace_until = time.monotonic() + 2.5
 
     def reset_media_controls(self) -> None:
         self.has_playing_dom_media = False
         self.has_dom_media = False
-        self.media_controls_active = False
+        self._audible_confirmed_media = False
+        self._was_playing_media = False
         self._pause_grace_until = 0.0
         self.media_title = ""
         self._vol_hud_timer.stop()
+        self._media_hide_timer.stop()
         if hasattr(self.browser, "_hide_tab_volume_hud"):
             self.browser._hide_tab_volume_hud(self)
+
+    def _on_media_hide_timeout(self) -> None:
+        if hasattr(self.browser, "_on_tab_media_hide_timeout"):
+            self.browser._on_tab_media_hide_timeout(self)
 
     def _hide_vol_hud(self) -> None:
         if hasattr(self.browser, "_hide_tab_volume_hud"):
@@ -1593,7 +1605,6 @@ class _BrowserTab(QWidget):
         self.master_volume = clamped
         if clamped > 0.01:
             self.last_nonzero_volume = clamped
-        self.media_controls_active = True
         muted = False
         if self.view is not None and self.view.page() is not None:
             page = self.view.page()
@@ -1615,7 +1626,6 @@ class _BrowserTab(QWidget):
         page = self.view.page()
         if not hasattr(page, "setAudioMuted"):
             return
-        self.media_controls_active = True
         currently_muted = bool(page.isAudioMuted())
         if currently_muted or self.master_volume <= 0.005:
             page.setAudioMuted(False)
@@ -1637,18 +1647,22 @@ class _BrowserTab(QWidget):
     def toggle_play_pause(self) -> None:
         if self.view is None or self.view.page() is None:
             return
-        self.media_controls_active = True
         self._media_state_epoch += 1
 
         def _after_toggle(res):
             if res == "paused":
                 self.has_playing_dom_media = False
+                self._audible_confirmed_media = False
                 self._pause_grace_until = time.monotonic() + 2.5
+                if hasattr(self.browser, "_hide_tab_volume_hud"):
+                    self.browser._hide_tab_volume_hud(self)
             elif res == "playing":
                 self.has_playing_dom_media = True
                 self._pause_grace_until = 0.0
             elif res == "toggled":
                 self.has_playing_dom_media = not self.has_playing_dom_media
+                if not self.has_playing_dom_media:
+                    self._audible_confirmed_media = False
                 self._pause_grace_until = 0.0 if self.has_playing_dom_media else (time.monotonic() + 2.5)
             if hasattr(self.browser, "_on_tab_audio_changed"):
                 self.browser._on_tab_audio_changed(self)
@@ -3016,8 +3030,6 @@ class ChromiumBrowserWidget(QWidget):
             tab.master_volume = clamped_vol
             if clamped_vol > 0.01:
                 tab.last_nonzero_volume = clamped_vol
-            if clamped_vol < 0.999:
-                tab.media_controls_active = True
         sizes = record.get("devtools")
         if isinstance(sizes, list) and len(sizes) == 2 and all(type(v) is int and v > 0 for v in sizes):
             tab.toggle_devtools(True)
@@ -4898,7 +4910,7 @@ class ChromiumBrowserWidget(QWidget):
             if not tab.is_newtab:
                 menu.addAction("Duplicate Tab", lambda u=tab.view.url(): self.new_tab(u, switch=True))
             page = tab.view.page()
-            if self._tab_has_media_controls(tab):
+            if self._tab_has_media_controls(tab) or tab.has_dom_media:
                 playing = self.is_tab_playing_media(tab)
                 menu.addAction(
                     "Pause Media" if playing else "Play Media",
@@ -5906,23 +5918,34 @@ class ChromiumBrowserWidget(QWidget):
     # Multi-Tab Picture in Picture & Media State
     # ------------------------------------------------------------------
 
+    def _sync_tab_media_hide_timer(self, tab: _BrowserTab) -> None:
+        if tab is None or tab not in self._tabs:
+            return
+        playing_now = self.is_tab_playing_media(tab)
+        if playing_now:
+            tab._was_playing_media = True
+            if tab._media_hide_timer.isActive():
+                tab._media_hide_timer.stop()
+        elif tab._was_playing_media:
+            tab._was_playing_media = False
+            tab._media_hide_timer.start()
+
+    def _on_tab_media_hide_timeout(self, tab: _BrowserTab) -> None:
+        if tab not in self._tabs:
+            return
+        if not self._tab_has_media_controls(tab):
+            self._hide_tab_volume_hud(tab)
+        self._refresh_tab_media_controls(tab)
+
     def _tab_has_media_controls(self, tab: _BrowserTab) -> bool:
         if tab is None or tab.is_newtab or tab.view is None or tab.view.page() is None:
             return False
-        page = tab.view.page()
-        muted = bool(hasattr(page, "isAudioMuted") and page.isAudioMuted())
-        audible = bool(hasattr(page, "recentlyAudible") and page.recentlyAudible())
-        return bool(
-            audible
-            or muted
-            or tab.has_playing_dom_media
-            or tab.media_controls_active
-            or tab.master_volume < 0.999
-        )
+        return bool(self.is_tab_playing_media(tab) or tab._media_hide_timer.isActive())
 
     def _refresh_tab_media_controls(self, tab: _BrowserTab) -> None:
         if tab not in self._tabs or not hasattr(self, "tab_bar"):
             return
+        self._sync_tab_media_hide_timer(tab)
         bar_idx = self.bar_index_of(tab)
         if bar_idx < 0:
             return
@@ -5997,7 +6020,7 @@ class ChromiumBrowserWidget(QWidget):
                     return False
             else:
                 return False
-            if not (self._tab_has_media_controls(tab) or tab.has_dom_media):
+            if not self._tab_has_media_controls(tab):
                 return False
         step = wheel_volume_step(event)
         if step == 0.0:
@@ -6008,12 +6031,15 @@ class ChromiumBrowserWidget(QWidget):
     def _on_tab_audio_changed(self, tab: _BrowserTab) -> None:
         if tab in self._tabs and tab.view is not None and tab.view.page() is not None:
             page = tab.view.page()
-            if (
-                (hasattr(page, "recentlyAudible") and page.recentlyAudible())
-                or (hasattr(page, "isAudioMuted") and page.isAudioMuted())
-                or tab.has_playing_dom_media
-            ):
-                tab.media_controls_active = True
+            audible = bool(hasattr(page, "recentlyAudible") and page.recentlyAudible())
+            if audible:
+                if time.monotonic() >= float(getattr(tab, "_pause_grace_until", 0.0)):
+                    tab._audible_confirmed_media = True
+            elif not tab.has_playing_dom_media:
+                tab._audible_confirmed_media = False
+        self._sync_tab_media_hide_timer(tab)
+        if not self._tab_has_media_controls(tab):
+            self._hide_tab_volume_hud(tab)
         self._refresh_tab_label(tab)
         if tab in self._pip_windows:
             self._pip_windows[tab].refresh_info()
@@ -6032,7 +6058,7 @@ class ChromiumBrowserWidget(QWidget):
             } catch (e) {}
           };
           collect(document);
-          const playing = els.some(el => !el.paused && !el.ended && el.readyState >= 2);
+          const playing = els.some(el => !el.paused && !el.ended && el.readyState >= 2 && !el.muted);
           const hasMedia = els.some(el => el.readyState >= 1 || Boolean(el.currentSrc || el.src));
           let metaTitle = "";
           try {
@@ -6061,27 +6087,35 @@ class ChromiumBrowserWidget(QWidget):
                     return
                 prev_playing = t.has_playing_dom_media
                 prev_has_media = t.has_dom_media
-                prev_active = t.media_controls_active
                 playing = bool(res.get("playing"))
                 has_media = bool(res.get("hasMedia"))
                 t.has_playing_dom_media = playing
                 t.has_dom_media = has_media
+                t_page = t.view.page() if t.view is not None else None
+                audible = bool(t_page is not None and hasattr(t_page, "recentlyAudible") and t_page.recentlyAudible())
+                if audible and time.monotonic() >= float(getattr(t, "_pause_grace_until", 0.0)):
+                    t._audible_confirmed_media = True
+                elif not audible and not playing:
+                    t._audible_confirmed_media = False
                 if playing:
-                    t.media_controls_active = True
                     t._pause_grace_until = 0.0
                 elif prev_playing:
                     t._pause_grace_until = time.monotonic() + 2.5
-                if not playing and not has_media:
-                    t_page = t.view.page() if t.view is not None else None
-                    audible = bool(t_page is not None and hasattr(t_page, "recentlyAudible") and t_page.recentlyAudible())
-                    muted = bool(t_page is not None and hasattr(t_page, "isAudioMuted") and t_page.isAudioMuted())
-                    if not audible and not muted and t.master_volume >= 0.999:
-                        t.media_controls_active = False
+                self._sync_tab_media_hide_timer(t)
+                new_visible = self._tab_has_media_controls(t)
+                holder_visible = None
+                bar_idx = self.bar_index_of(t)
+                if bar_idx >= 0 and hasattr(self, "tab_bar"):
+                    holder = self.tab_bar.tabButton(bar_idx, QTabBar.ButtonPosition.RightSide)
+                    if holder is not None and hasattr(holder, "_fc_play_btn"):
+                        holder_visible = holder._fc_play_btn.isVisible()
                 new_meta = str(res.get("metaTitle") or "").strip()
                 meta_changed = new_meta != t.media_title
                 if meta_changed:
                     t.media_title = new_meta
-                if playing != prev_playing or has_media != prev_has_media or t.media_controls_active != prev_active:
+                if playing != prev_playing or has_media != prev_has_media or holder_visible != new_visible:
+                    if not new_visible:
+                        self._hide_tab_volume_hud(t)
                     self._refresh_tab_media_controls(t)
                     if t in self._pip_windows:
                         self._pip_windows[t].refresh_info()
@@ -6099,12 +6133,15 @@ class ChromiumBrowserWidget(QWidget):
     def is_tab_playing_media(self, tab: _BrowserTab) -> bool:
         if tab is None or tab.is_newtab or tab.view is None or tab.view.page() is None:
             return False
-        if tab.has_playing_dom_media:
-            return True
         if time.monotonic() < float(getattr(tab, "_pause_grace_until", 0.0)):
             return False
         page = tab.view.page()
-        return bool(hasattr(page, "recentlyAudible") and page.recentlyAudible())
+        if hasattr(page, "recentlyAudible") and page.recentlyAudible():
+            return True
+        muted = bool(hasattr(page, "isAudioMuted") and page.isAudioMuted())
+        if (muted or tab.master_volume <= 0.005) and tab._audible_confirmed_media and tab.has_playing_dom_media:
+            return True
+        return False
 
     def _pip_host_widget(self) -> QWidget:
         central = self.app.centralWidget() if hasattr(self.app, "centralWidget") else None

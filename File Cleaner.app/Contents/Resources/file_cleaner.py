@@ -90,6 +90,7 @@ from archive_preview import ARCHIVE_SUFFIXES, extract_archive
 from cache_cleaner import CacheCleanerDialog
 from duplicates import DuplicatesDialog
 from large_files import LargeFilesDialog
+from recent_files import RecentFilesWidget
 from file_tabs import FileBrowserTab, FileTabStrip, FileTabVisual
 from floating_pip import FloatingFileTabView, FloatingPiPWindow
 from folder_access import FolderAccess
@@ -1861,8 +1862,89 @@ class _ResizeSplitter(SplitResizeSplitter):
         self.browser = browser
 
 
+class SidebarButton(ResponsiveButton):
+    """Sidebar button supporting vertical drag-and-drop reordering."""
+
+    def __init__(
+        self,
+        text: str,
+        *,
+        sidebar: "SidebarWidget",
+        section: str,
+        item_key: str,
+        icon_name: str | None = None,
+        parent: QWidget | None = None,
+        icon_size: int = 16,
+        compact_width: int = 34,
+        custom_icon: QIcon | None = None,
+    ):
+        super().__init__(
+            text,
+            icon_name=icon_name,
+            parent=parent,
+            icon_size=icon_size,
+            compact_width=compact_width,
+            custom_icon=custom_icon,
+        )
+        self.sidebar_widget = sidebar
+        self.sidebar_section = section
+        self.sidebar_item_key = item_key
+        self._drag_start_global: QPoint | None = None
+        self._dragging_reorder: bool = False
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start_global = event.globalPosition().toPoint()
+            self._dragging_reorder = False
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (event.buttons() & Qt.MouseButton.LeftButton) and self._drag_start_global is not None:
+            global_pos = event.globalPosition().toPoint()
+            if not self._dragging_reorder:
+                if (global_pos - self._drag_start_global).manhattanLength() >= QApplication.startDragDistance():
+                    if self.sidebar_widget.can_reorder_button(self):
+                        self._dragging_reorder = True
+                        self.setDown(False)
+                        self.sidebar_widget.begin_button_reorder(self, global_pos)
+                        event.accept()
+                        return
+            else:
+                self.sidebar_widget.update_button_reorder(global_pos)
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._dragging_reorder:
+            self._dragging_reorder = False
+            self._drag_start_global = None
+            self.setDown(False)
+            self.sidebar_widget.finish_button_reorder(event.globalPosition().toPoint())
+            event.accept()
+            return
+        self._drag_start_global = None
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if self._dragging_reorder and event.key() == Qt.Key.Key_Escape:
+            self._dragging_reorder = False
+            self._drag_start_global = None
+            self.sidebar_widget.cancel_button_reorder()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def hideEvent(self, event):
+        if self._dragging_reorder:
+            self._dragging_reorder = False
+            self._drag_start_global = None
+            self.sidebar_widget.cancel_button_reorder()
+        super().hideEvent(event)
+
+
 class SidebarWidget(QFrame):
-    """Sidebar supporting folder drag-and-drop pinning and responsive icon-only mode."""
+    """Sidebar supporting folder drag-and-drop pinning, button reordering, and responsive icon-only mode."""
 
     COLLAPSED_WIDTH = 62
 
@@ -1878,6 +1960,204 @@ class SidebarWidget(QFrame):
         self._compact_sync_timer.setSingleShot(True)
         self._compact_sync_timer.setInterval(0)
         self._compact_sync_timer.timeout.connect(self.sync_compact_mode)
+        self._drag_btn: SidebarButton | None = None
+        self._drag_section: str | None = None
+        self._drag_insert_index: int = -1
+        self._drag_grab_offset_y: int = 0
+        self._drag_ghost: QLabel | None = None
+        self._drop_indicator: QFrame | None = None
+        self._override_cursor_active: bool = False
+        self._drag_scroll_timer = QTimer(self)
+        self._drag_scroll_timer.setInterval(30)
+        self._drag_scroll_timer.timeout.connect(self._tick_drag_autoscroll)
+
+    def _visible_section_buttons(self, section: str) -> list[SidebarButton]:
+        result: list[SidebarButton] = []
+        for btn in self.browser._sidebar_section_buttons.get(section, []):
+            try:
+                if not btn.isHidden():
+                    result.append(btn)
+            except RuntimeError:
+                pass
+        return result
+
+    def can_reorder_button(self, btn: SidebarButton) -> bool:
+        return len(self._visible_section_buttons(btn.sidebar_section)) >= 2
+
+    def begin_button_reorder(self, btn: SidebarButton, global_pos: QPoint) -> None:
+        self.cancel_button_reorder()
+        if not self.can_reorder_button(btn):
+            return
+        self._drag_btn = btn
+        self._drag_section = btn.sidebar_section
+        self._drag_grab_offset_y = max(0, min(btn.height(), btn.mapFromGlobal(global_pos).y()))
+
+        # Subtle floating ghost of the dragged button
+        raw = btn.grab()
+        ghost_pix = QPixmap(raw.size())
+        ghost_pix.setDevicePixelRatio(raw.devicePixelRatio())
+        ghost_pix.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(ghost_pix)
+        painter.setOpacity(0.78)
+        painter.drawPixmap(0, 0, raw)
+        painter.end()
+
+        if self._drag_ghost is None:
+            self._drag_ghost = QLabel(self)
+            self._drag_ghost.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self._drag_ghost.setStyleSheet("background: transparent; border: none;")
+        self._drag_ghost.setPixmap(ghost_pix)
+        self._drag_ghost.resize(btn.size())
+        self._drag_ghost.show()
+        self._drag_ghost.raise_()
+
+        if self._drop_indicator is None:
+            self._drop_indicator = QFrame(self)
+            self._drop_indicator.setObjectName("SidebarDropIndicator")
+            self._drop_indicator.setFrameShape(QFrame.Shape.NoFrame)
+            self._drop_indicator.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            self._drop_indicator.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self._drop_indicator.setFixedHeight(2)
+        self._drop_indicator.show()
+        self._drop_indicator.raise_()
+
+        btn.setProperty("dragging", True)
+        style = btn.style()
+        if style is not None:
+            style.unpolish(btn)
+            style.polish(btn)
+
+        if not self._override_cursor_active:
+            QApplication.setOverrideCursor(Qt.CursorShape.ClosedHandCursor)
+            self._override_cursor_active = True
+
+        if self._drag_section != "configurations":
+            self._drag_scroll_timer.start()
+
+        self.update_button_reorder(global_pos)
+
+    def _tick_drag_autoscroll(self) -> None:
+        if self._drag_btn is None or self._drag_section == "configurations":
+            self._drag_scroll_timer.stop()
+            return
+        scroll = getattr(self.browser, "sidebar_scroll", None)
+        if scroll is None:
+            return
+        try:
+            vp = scroll.viewport()
+            bar = scroll.verticalScrollBar()
+            if bar.maximum() <= 0:
+                return
+            local_vp = vp.mapFromGlobal(QCursor.pos())
+            edge = 24
+            step = 0
+            if local_vp.y() < edge:
+                step = -max(3, (edge - local_vp.y()) // 3)
+            elif local_vp.y() > vp.height() - edge:
+                step = max(3, (local_vp.y() - (vp.height() - edge)) // 3)
+            if step != 0:
+                prev = bar.value()
+                bar.setValue(prev + step)
+                if bar.value() != prev:
+                    self.update_button_reorder(QCursor.pos())
+        except RuntimeError:
+            self._drag_scroll_timer.stop()
+
+    def update_button_reorder(self, global_pos: QPoint) -> None:
+        if self._drag_btn is None or not self._drag_section:
+            return
+        buttons = self._visible_section_buttons(self._drag_section)
+        if len(buttons) < 2:
+            self.cancel_button_reorder()
+            return
+
+        local_pos = self.mapFromGlobal(global_pos)
+        y = local_pos.y()
+
+        insert_idx = len(buttons)
+        for idx, b in enumerate(buttons):
+            top_y = b.mapTo(self, QPoint(0, 0)).y()
+            mid_y = top_y + b.height() / 2.0
+            if y < mid_y:
+                insert_idx = idx
+                break
+        self._drag_insert_index = insert_idx
+
+        if insert_idx == 0:
+            line_y = buttons[0].mapTo(self, QPoint(0, 0)).y() - 1
+        elif insert_idx == len(buttons):
+            last_btn = buttons[-1]
+            line_y = last_btn.mapTo(self, QPoint(0, 0)).y() + last_btn.height()
+        else:
+            prev_b = buttons[insert_idx - 1]
+            next_b = buttons[insert_idx]
+            prev_bot = prev_b.mapTo(self, QPoint(0, 0)).y() + prev_b.height()
+            next_top = next_b.mapTo(self, QPoint(0, 0)).y()
+            line_y = (prev_bot + next_top) // 2
+
+        btn_left = buttons[0].mapTo(self, QPoint(0, 0)).x()
+        btn_width = buttons[0].width()
+
+        if self._drag_section != "configurations":
+            scroll = getattr(self.browser, "sidebar_scroll", None)
+            if scroll is not None:
+                try:
+                    vp = scroll.viewport()
+                    vp_top = vp.mapTo(self, QPoint(0, 0)).y()
+                    vp_bot = vp_top + vp.height()
+                    line_y = max(vp_top, min(vp_bot - 2, line_y))
+                except RuntimeError:
+                    pass
+
+        if self._drop_indicator is not None:
+            self._drop_indicator.setGeometry(btn_left + 4, line_y, max(16, btn_width - 8), 2)
+            self._drop_indicator.show()
+            self._drop_indicator.raise_()
+
+        if self._drag_ghost is not None:
+            ghost_y = max(4, min(self.height() - self._drag_ghost.height() - 4, y - self._drag_grab_offset_y))
+            self._drag_ghost.move(btn_left, ghost_y)
+            self._drag_ghost.show()
+            self._drag_ghost.raise_()
+
+    def finish_button_reorder(self, global_pos: QPoint) -> None:
+        if self._drag_btn is None or not self._drag_section:
+            self.cancel_button_reorder()
+            return
+        self.update_button_reorder(global_pos)
+        section = self._drag_section
+        item_key = self._drag_btn.sidebar_item_key
+        insert_idx = self._drag_insert_index
+        self.cancel_button_reorder()
+        if insert_idx >= 0:
+            self.browser._reorder_sidebar_item(section, item_key, insert_idx)
+
+    def cancel_button_reorder(self) -> None:
+        self._drag_scroll_timer.stop()
+        btn = self._drag_btn
+        self._drag_btn = None
+        self._drag_section = None
+        self._drag_insert_index = -1
+        if btn is not None:
+            try:
+                btn.setProperty("dragging", False)
+                style = btn.style()
+                if style is not None:
+                    style.unpolish(btn)
+                    style.polish(btn)
+            except RuntimeError:
+                pass
+        if self._drag_ghost is not None:
+            self._drag_ghost.hide()
+        if self._drop_indicator is not None:
+            self._drop_indicator.hide()
+        if self._override_cursor_active:
+            QApplication.restoreOverrideCursor()
+            self._override_cursor_active = False
+
+    def hideEvent(self, event):
+        self.cancel_button_reorder()
+        super().hideEvent(event)
 
     def schedule_compact_sync(self):
         if not self._compact_sync_timer.isActive():
@@ -2277,6 +2557,7 @@ class FileCleaner(QMainWindow):
         self._sidebar_responsive_buttons = []
         self._sidebar_text_widgets = []
         self._sidebar_compact_dividers = []
+        self._sidebar_section_buttons: dict[str, list[SidebarButton]] = {}
         self._sidebar_brand_row = None
         self._sidebar_brand_icon = None
         self._sidebar_brand_title = None
@@ -2284,6 +2565,9 @@ class FileCleaner(QMainWindow):
         self._dup_dirs_by_root: dict[Path, set[Path]] = {}
         self.cache_cleaner_dialog = None
         self.large_files_dialog = None
+        self.recent_files_view = None
+        self.recent_files_button = None
+        self._recent_files_active = False
         self.pending_select_name = None
         pins = sidebar_data.get("pins")
         self.pins = []
@@ -2303,6 +2587,15 @@ class FileCleaner(QMainWindow):
                         entry["color"] = v["color"]
                     if entry:
                         self.sidebar_custom_icons[k] = entry
+        raw_orders = sidebar_data.get("section_orders")
+        self.sidebar_section_orders: dict[str, list[str]] = {}
+        if isinstance(raw_orders, dict):
+            for section_name in ("locations", "resources", "configurations"):
+                items = raw_orders.get(section_name)
+                if isinstance(items, list):
+                    cleaned = list(dict.fromkeys(k for k in items if isinstance(k, str) and k))
+                    if cleaned:
+                        self.sidebar_section_orders[section_name] = cleaned
         self._icon_cache: dict[tuple[str, str | None], QIcon] = {}
 
         self.inspector_path = None
@@ -2505,7 +2798,7 @@ class FileCleaner(QMainWindow):
                 border: 1px solid {c["icon"]};
                 border-radius: 10px;
             }}
-            #SidebarScroll, #SidebarBody {{
+            #SidebarScroll, #SidebarBody, #SidebarViewport, #SidebarConfigBox {{
                 background: transparent;
                 border: none;
             }}
@@ -2527,6 +2820,11 @@ class FileCleaner(QMainWindow):
             }}
             #SidebarCompactDivider {{
                 background: {c["line"]};
+                border: none;
+            }}
+            #SidebarDropIndicator {{
+                background: {c["accent"]};
+                border-radius: 1px;
                 border: none;
             }}
             #SidebarHint, #SidebarMuted {{
@@ -2565,6 +2863,11 @@ class FileCleaner(QMainWindow):
             QPushButton[role="sidebar-icon"][current="true"] {{
                 background: {c["sidebar_active"]};
                 color: {c["sidebar_active_text"]};
+            }}
+            QPushButton[role="sidebar"][dragging="true"],
+            QPushButton[role="sidebar-icon"][dragging="true"] {{
+                background: {c["sidebar_hover"]};
+                color: {c["muted"]};
             }}
             QPushButton[role="update"] {{
                 background: {c["accent"]};
@@ -2828,6 +3131,8 @@ class FileCleaner(QMainWindow):
             self.cache_cleaner_dialog.apply_theme()
         if self.large_files_dialog is not None:
             self.large_files_dialog.apply_theme()
+        if self.recent_files_view is not None:
+            self.recent_files_view.apply_theme()
 
     def _refresh_button_icons(self):
         c = self.colors
@@ -3179,6 +3484,9 @@ class FileCleaner(QMainWindow):
         self.tree.itemDoubleClicked.connect(self._item_double_clicked)
         self.tree.customContextMenuRequested.connect(self.show_context)
         table_layout.addWidget(self.tree)
+        self.recent_files_view = RecentFilesWidget(self, self.table_frame)
+        self.recent_files_view.hide()
+        table_layout.addWidget(self.recent_files_view)
         self.main_vertical_splitter.addWidget(self.table_frame)
         self.project_editor = ProjectEditor(self, self)
 
@@ -3466,21 +3774,96 @@ class FileCleaner(QMainWindow):
         esc_filter.setContext(Qt.ShortcutContext.WidgetShortcut)
         esc_filter.activated.connect(self.clear_filter)
 
+    def _sidebar_default_section_keys(self, section: str) -> list[str]:
+        if section == "pins":
+            return [str(p) for p in self.pins]
+        if section == "locations":
+            return ["location:recents"] + [str(loc_path) for _title, loc_path, _icon_key in self.locations]
+        if section == "resources":
+            return ["resource:browser", "resource:ai"]
+        if section == "configurations":
+            return ["settings:settings", "settings:agent_profile", "settings:lock"]
+        return []
+
+    def _sidebar_section_order(self, section: str) -> list[str]:
+        defaults = self._sidebar_default_section_keys(section)
+        if section == "pins":
+            return defaults
+        saved = self.sidebar_section_orders.get(section, [])
+        default_set = set(defaults)
+        ordered = [k for k in saved if k in default_set]
+        seen = set(ordered)
+        for k in defaults:
+            if k not in seen:
+                ordered.append(k)
+        return ordered
+
+    def _reorder_sidebar_item(self, section: str, item_key: str, insert_index: int) -> None:
+        visible_buttons = self.sidebar._visible_section_buttons(section)
+        visible_keys = [b.sidebar_item_key for b in visible_buttons]
+        if item_key not in visible_keys or len(visible_keys) < 2:
+            return
+        orig_idx = visible_keys.index(item_key)
+        reordered = list(visible_keys)
+        moved = reordered.pop(orig_idx)
+        target_idx = insert_index - 1 if insert_index > orig_idx else insert_index
+        target_idx = max(0, min(len(reordered), target_idx))
+        reordered.insert(target_idx, moved)
+        if reordered == visible_keys:
+            return
+
+        full_order = self._sidebar_section_order(section)
+        hidden = [k for k in full_order if k not in reordered]
+        final_order = reordered + hidden
+
+        if section == "pins":
+            pin_by_key = {str(p): p for p in self.pins}
+            new_pins = [pin_by_key[k] for k in final_order if k in pin_by_key]
+            for p in self.pins:
+                if p not in new_pins:
+                    new_pins.append(p)
+            if new_pins != self.pins:
+                self.save_sidebar(self.sidebar_collapsed, new_pins)
+            return
+
+        updated_orders = dict(self.sidebar_section_orders)
+        updated_orders[section] = final_order
+        self.save_sidebar(self.sidebar_collapsed, self.pins, section_orders=updated_orders)
+
     def render_sidebar(self):
+        self.sidebar.cancel_button_reorder()
+        prev_scroll = 0
+        old_scroll = getattr(self, "sidebar_scroll", None)
+        if old_scroll is not None:
+            try:
+                prev_scroll = old_scroll.verticalScrollBar().value()
+            except RuntimeError:
+                prev_scroll = 0
+
         collapsed = bool(getattr(self.sidebar, "_compact_mode", False))
         self._sidebar_responsive_buttons = []
         self._sidebar_text_widgets = []
         self._sidebar_compact_dividers = []
+        self._sidebar_section_buttons = {
+            "pins": [],
+            "locations": [],
+            "resources": [],
+            "configurations": [],
+        }
 
         def add_compact_divider(layout, parent):
             wrap = QWidget(parent)
             wrap.setObjectName("SidebarDividerWrap")
+            wrap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             wrap.installEventFilter(self.sidebar)
             wrap_layout = QHBoxLayout(wrap)
             wrap_layout.setContentsMargins(6, 5, 6, 5)
             wrap_layout.setSpacing(0)
             line = QFrame(wrap)
             line.setObjectName("SidebarCompactDivider")
+            line.setFrameShape(QFrame.Shape.NoFrame)
+            line.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            line.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             line.setFixedHeight(1)
             line.installEventFilter(self.sidebar)
             wrap_layout.addWidget(line)
@@ -3533,7 +3916,9 @@ class FileCleaner(QMainWindow):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.viewport().setStyleSheet("background: transparent;")
+        scroll.viewport().setObjectName("SidebarViewport")
+        scroll.viewport().setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        scroll.viewport().setAutoFillBackground(False)
         scroll.viewport().installEventFilter(self.sidebar)
 
         body = QWidget(scroll)
@@ -3545,14 +3930,18 @@ class FileCleaner(QMainWindow):
 
         self.location_buttons = {}
 
-        def add_nav_button(title, icon, target_path, is_pin=False):
-            btn = ResponsiveButton(
+        def add_nav_button(section, title, icon, target_path, is_pin=False):
+            btn = SidebarButton(
                 f"  {title}",
+                sidebar=self.sidebar,
+                section=section,
+                item_key=str(target_path),
                 parent=body,
                 icon_size=16,
                 compact_width=34,
                 custom_icon=icon,
             )
+            btn.setFixedHeight(28)
             btn.setProperty("role", "sidebar-icon" if collapsed else "sidebar")
             btn.setToolTip(str(target_path) if is_pin else title)
             btn.set_bar_icon_only(collapsed)
@@ -3563,6 +3952,48 @@ class FileCleaner(QMainWindow):
             )
             body_layout.addWidget(btn)
             self.location_buttons[target_path] = btn
+            self._sidebar_section_buttons[section].append(btn)
+            return btn
+
+        def add_sidebar_action(section, key, layout, parent, title, slot, *, icon_name=None, custom_icon=None, tooltip=None):
+            btn = SidebarButton(
+                f"  {title}",
+                sidebar=self.sidebar,
+                section=section,
+                item_key=key,
+                icon_name=icon_name,
+                parent=parent,
+                icon_size=15,
+                compact_width=34,
+                custom_icon=custom_icon,
+            )
+            btn.setFixedHeight(28)
+            btn.refresh_icon(self.colors["text"])
+            btn.setProperty("role", "sidebar-icon" if collapsed else "sidebar")
+            btn.setToolTip(tooltip or title)
+            btn.setAccessibleName(title)
+            btn.set_bar_icon_only(collapsed)
+            btn.clicked.connect(slot)
+            layout.addWidget(btn)
+            self._sidebar_responsive_buttons.append(btn)
+            self._sidebar_section_buttons[section].append(btn)
+            return btn
+
+        def add_custom_sidebar_button(section, layout, parent, key, title, default_icon, slot, tooltip=None):
+            btn = add_sidebar_action(
+                section, key, layout, parent, title, slot,
+                custom_icon=self._sidebar_icon_for_entry(key, default_icon), tooltip=tooltip,
+            )
+
+            def show_menu(pos):
+                menu = QMenu(self)
+                self._add_sidebar_icon_actions(menu, key, title, default_icon)
+                menu.exec(btn.mapToGlobal(pos))
+                menu.deleteLater()
+
+            btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            btn.customContextMenuRequested.connect(show_menu)
+            return btn
 
         pins_lbl = QLabel("PINS", body)
         pins_lbl.setObjectName("SidebarSection")
@@ -3585,7 +4016,7 @@ class FileCleaner(QMainWindow):
 
         for pin_path in self.pins:
             icon = self._sidebar_icon_for_path(pin_path)
-            add_nav_button(pin_path.name or str(pin_path), icon, pin_path, is_pin=True)
+            add_nav_button("pins", pin_path.name or str(pin_path), icon, pin_path, is_pin=True)
 
         loc_lbl = QLabel("LOCATIONS", body)
         loc_lbl.setObjectName("SidebarSection")
@@ -3596,40 +4027,18 @@ class FileCleaner(QMainWindow):
         body_layout.addWidget(loc_lbl)
         add_compact_divider(body_layout, body)
 
-        for title, loc_path, icon_key in self.locations:
-            add_nav_button(title, self._sidebar_icon_for_path(loc_path, icon_key), loc_path, is_pin=False)
+        locations_by_key = {str(loc_path): (title, loc_path, icon_key) for title, loc_path, icon_key in self.locations}
+        self.recent_files_button = None
+        for key in self._sidebar_section_order("locations"):
+            if key == "location:recents":
+                self.recent_files_button = add_custom_sidebar_button(
+                    "locations", body_layout, body, "location:recents", "Recents", "temp",
+                    self.show_recent_files, "Show recently modified files",
+                )
+            elif key in locations_by_key:
+                title, loc_path, icon_key = locations_by_key[key]
+                add_nav_button("locations", title, self._sidebar_icon_for_path(loc_path, icon_key), loc_path, is_pin=False)
         self._update_sidebar_location()
-
-        def add_sidebar_action(layout, parent, title, slot, *, icon_name=None, custom_icon=None, tooltip=None):
-            btn = ResponsiveButton(
-                f"  {title}", icon_name=icon_name, parent=parent,
-                icon_size=15, compact_width=34, custom_icon=custom_icon,
-            )
-            btn.refresh_icon(self.colors["text"])
-            btn.setProperty("role", "sidebar-icon" if collapsed else "sidebar")
-            btn.setToolTip(tooltip or title)
-            btn.setAccessibleName(title)
-            btn.set_bar_icon_only(collapsed)
-            btn.clicked.connect(slot)
-            layout.addWidget(btn)
-            self._sidebar_responsive_buttons.append(btn)
-            return btn
-
-        def add_custom_sidebar_button(layout, parent, key, title, default_icon, slot, tooltip=None):
-            btn = add_sidebar_action(
-                layout, parent, title, slot,
-                custom_icon=self._sidebar_icon_for_entry(key, default_icon), tooltip=tooltip,
-            )
-
-            def show_menu(pos):
-                menu = QMenu(self)
-                self._add_sidebar_icon_actions(menu, key, title, default_icon)
-                menu.exec(btn.mapToGlobal(pos))
-                menu.deleteLater()
-
-            btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            btn.customContextMenuRequested.connect(show_menu)
-            return btn
 
         resources_lbl = QLabel("RESOURCES", body)
         resources_lbl.setObjectName("SidebarSection")
@@ -3639,58 +4048,80 @@ class FileCleaner(QMainWindow):
         self._sidebar_text_widgets.append(resources_lbl)
         body_layout.addWidget(resources_lbl)
         add_compact_divider(body_layout, body)
-        self.browser_button = add_custom_sidebar_button(
-            body_layout, body, "resource:browser", "Browser", "browser",
-            self.toggle_web_browser, "Toggle Web Browser (⌘B)",
-        )
-        self.browser_button.setVisible(ChromiumBrowserWidget.is_available())
-        add_custom_sidebar_button(
-            body_layout, body, "resource:ai", "AI Assistant", "ai",
-            self.toggle_ai_chat, "Toggle AI Assistant (⌘J)",
-        )
+        resource_specs = {
+            "resource:browser": ("Browser", "browser", self.toggle_web_browser, "Toggle Web Browser (⌘B)"),
+            "resource:ai": ("AI Assistant", "ai", self.toggle_ai_chat, "Toggle AI Assistant (⌘J)"),
+        }
+        self.browser_button = None
+        for key in self._sidebar_section_order("resources"):
+            spec = resource_specs.get(key)
+            if spec is None:
+                continue
+            title, default_icon, slot, tooltip = spec
+            btn = add_custom_sidebar_button("resources", body_layout, body, key, title, default_icon, slot, tooltip)
+            if key == "resource:browser":
+                self.browser_button = btn
+                self.browser_button.setVisible(ChromiumBrowserWidget.is_available())
 
         body_layout.addStretch(1)
         self.sidebar_layout.addWidget(scroll, 1)
 
-        # Bottom configurations section
-        config_lbl = QLabel("CONFIGURATIONS", self.sidebar)
+        # Bottom configurations section (matches body_layout spacing and button sizing)
+        config_box = QWidget(self.sidebar)
+        config_box.setObjectName("SidebarConfigBox")
+        config_box.installEventFilter(self.sidebar)
+        config_layout = QVBoxLayout(config_box)
+        config_layout.setContentsMargins(0, 0, 0, 0)
+        config_layout.setSpacing(2)
+
+        config_lbl = QLabel("CONFIGURATIONS", config_box)
         config_lbl.setObjectName("SidebarSection")
         config_lbl.setContentsMargins(8, 6, 0, 2)
         config_lbl.setVisible(not collapsed)
         config_lbl.installEventFilter(self.sidebar)
         self._sidebar_text_widgets.append(config_lbl)
-        self.sidebar_layout.addWidget(config_lbl)
-        add_compact_divider(self.sidebar_layout, self.sidebar)
+        config_layout.addWidget(config_lbl)
+        add_compact_divider(config_layout, config_box)
 
         update_btn = ResponsiveButton(
             "  Restart to Update",
             icon_name="update",
-            parent=self.sidebar,
+            parent=config_box,
             icon_size=15,
             compact_width=34,
         )
+        update_btn.setFixedHeight(28)
         update_btn.refresh_icon(self.colors["selected_text"])
         update_btn.setProperty("role", "update-icon" if collapsed else "update")
         update_btn.setToolTip(self._update_tooltip_text())
         update_btn.set_bar_icon_only(collapsed)
         update_btn.clicked.connect(self.relaunch_app)
         update_btn.setVisible(self._update_available)
-        self.sidebar_layout.addWidget(update_btn)
+        config_layout.addWidget(update_btn)
         self.update_button = update_btn
         self._sync_update_ui()
 
-        for key, title, default_icon, slot in (
-            ("settings:settings", "Settings…", "settings", self.show_scan_settings),
-            ("settings:agent_profile", "Agent Profile…", "ai", self.show_agent_profile_settings),
-            ("settings:lock", "Access Settings…", "lock", self.open_access_settings),
-        ):
-            add_custom_sidebar_button(self.sidebar_layout, self.sidebar, key, title, default_icon, slot)
+        config_specs = {
+            "settings:settings": ("Settings…", "settings", self.show_scan_settings),
+            "settings:agent_profile": ("Agent Profile…", "ai", self.show_agent_profile_settings),
+            "settings:lock": ("Access Settings…", "lock", self.open_access_settings),
+        }
+        for key in self._sidebar_section_order("configurations"):
+            spec = config_specs.get(key)
+            if spec is None:
+                continue
+            title, default_icon, slot = spec
+            add_custom_sidebar_button("configurations", config_layout, config_box, key, title, default_icon, slot)
+
+        self.sidebar_layout.addWidget(config_box)
 
         # Lay out the scroll area at the sidebar's true width before attaching `body`
         # so freshly constructed buttons never receive a bogus 100px transient resize.
         self.sidebar_layout.activate()
         scroll.setWidget(body)
         body_layout.activate()
+        if prev_scroll > 0:
+            scroll.verticalScrollBar().setValue(prev_scroll)
         if not collapsed:
             for btn in self._sidebar_all_buttons():
                 btn.set_bar_icon_only(False)
@@ -3884,7 +4315,7 @@ class FileCleaner(QMainWindow):
 
     def _update_sidebar_location(self):
         active = None
-        if self.path is not None:
+        if not self._recent_files_active and self.path is not None:
             active = next((path for path in (self.path, *self.path.parents) if path in self.location_buttons), None)
         for path, btn in self.location_buttons.items():
             current = path == active
@@ -3892,6 +4323,15 @@ class FileCleaner(QMainWindow):
                 btn.setProperty("current", current)
                 btn.style().unpolish(btn)
                 btn.style().polish(btn)
+        recents_btn = getattr(self, "recent_files_button", None)
+        if recents_btn is not None:
+            try:
+                if recents_btn.property("current") != self._recent_files_active:
+                    recents_btn.setProperty("current", self._recent_files_active)
+                    recents_btn.style().unpolish(recents_btn)
+                    recents_btn.style().polish(recents_btn)
+            except RuntimeError:
+                self.recent_files_button = None
 
     def _apply_sidebar_compact_mode(self, compact: bool):
         brand_row = getattr(self, "_sidebar_brand_row", None)
@@ -3956,12 +4396,14 @@ class FileCleaner(QMainWindow):
             elif item.layout() is not None:
                 self._clear_layout(item.layout())
 
-    def save_sidebar(self, collapsed, pins, custom_icons=None):
+    def save_sidebar(self, collapsed, pins, custom_icons=None, section_orders=None):
         next_custom = self.sidebar_custom_icons if custom_icons is None else custom_icons
+        next_orders = self.sidebar_section_orders if section_orders is None else section_orders
         payload = {
             "collapsed": collapsed,
             "pins": [str(p) for p in pins],
             "custom_icons": next_custom,
+            "section_orders": next_orders,
         }
         try:
             write_json(self.sidebar_path, payload)
@@ -3971,6 +4413,7 @@ class FileCleaner(QMainWindow):
         self.sidebar_collapsed = collapsed
         self.pins = pins
         self.sidebar_custom_icons = dict(next_custom)
+        self.sidebar_section_orders = {k: list(v) for k, v in next_orders.items()}
         self.render_sidebar()
         self._apply_toolbar_icons()
         self._sync_file_tab_bar()
@@ -5223,6 +5666,11 @@ class FileCleaner(QMainWindow):
     def navigate(self, path, force=False):
         path = Path(os.path.abspath(path))
         if path == self.path:
+            if self._recent_files_active:
+                self._hide_recent_files_view()
+                self._update_sidebar_location()
+                self.tree.setFocus()
+                return
             self.restore_path()
             if force or not self.active_scan:
                 self.start_scan(force=force)
@@ -5604,7 +6052,32 @@ class FileCleaner(QMainWindow):
         if not self.closing:
             self.save_workspace()
 
+    def show_recent_files(self):
+        if self.recent_files_view is None:
+            return
+        self._recent_files_active = True
+        self.tree.hide()
+        self.recent_files_view.sync_tabs_visible(bool(self.tree.property("tabsVisible")))
+        self.recent_files_view.show()
+        self.path_entry.setText("Recents")
+        self.path_entry.setCursorPosition(len("Recents"))
+        self.recent_files_view.refresh()
+        self.recent_files_view.tree.setFocus()
+        self._update_sidebar_location()
+
+    def _hide_recent_files_view(self):
+        if not self._recent_files_active:
+            return
+        self._recent_files_active = False
+        if self.recent_files_view is not None:
+            self.recent_files_view.cancel_scan()
+            self.recent_files_view.hide()
+        self.tree.show()
+        self.restore_path()
+        self.update_status()
+
     def show_location(self, path, force=False, *, from_tab_switch=False, tab_filter=None, tab_scroll=None):
+        self._hide_recent_files_view()
         if not from_tab_switch:
             self._pending_tab_restore = None
             if self.path is not None and self.path != path:
@@ -5975,6 +6448,9 @@ class FileCleaner(QMainWindow):
         self.update_status()
 
     def scan_or_stop(self):
+        if self._recent_files_active and self.recent_files_view is not None:
+            self.recent_files_view.refresh()
+            return
         if not self.active_scan:
             self.start_scan()
             return
@@ -6236,6 +6712,9 @@ class FileCleaner(QMainWindow):
         self.status_label.setText("  ·  ".join(parts))
 
     def filter_changed(self, _text=""):
+        if self._recent_files_active and self.recent_files_view is not None:
+            self.recent_files_view.render_rows()
+            return
         tab = self.current_file_tab()
         if tab is not None:
             had_filter = bool(tab.filter_text.strip())
@@ -6754,6 +7233,9 @@ class FileCleaner(QMainWindow):
     def _unregister_large_files_dialog(self, dlg):
         if self.large_files_dialog is dlg:
             self.large_files_dialog = None
+        self.recent_files_view = None
+        self.recent_files_button = None
+        self._recent_files_active = False
 
     def preview_external_file(self, file_path: Path):
         if self.preview_panel is None:
@@ -6765,6 +7247,8 @@ class FileCleaner(QMainWindow):
         self.activateWindow()
 
     def reveal_in_browser(self, file_path: Path):
+        self._hide_recent_files_view()
+        self._update_sidebar_location()
         target = Path(os.path.abspath(file_path))
         parent = target.parent
         self.raise_()
@@ -8316,6 +8800,8 @@ fi
             self.cache_cleaner_dialog.close()
         if self.large_files_dialog is not None:
             self.large_files_dialog.close()
+        if self.recent_files_view is not None:
+            self.recent_files_view.cancel_scan()
         if getattr(self, "mcp_bridge", None) is not None:
             self.mcp_bridge.stop()
         if self._preview_pip_window is not None:
