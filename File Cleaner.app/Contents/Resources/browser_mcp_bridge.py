@@ -132,6 +132,38 @@ def _configure_qtwebengine_chromium_flags() -> None:
         tokens[feature_idx] = "--enable-features=" + ",".join(current)
 
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(tokens)
+    _pin_privacy_proxy()
+
+
+def _pin_privacy_proxy() -> None:
+    """Point Chromium at the loopback forwarder before QApplication starts."""
+    try:
+        from browser_privacy import ensure_forwarder
+        port = ensure_forwarder()
+    except Exception:
+        return
+    if not port:
+        return
+    import shlex
+    existing = (os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS") or "").strip()
+    try:
+        tokens = shlex.split(existing) if existing else []
+    except ValueError:
+        tokens = existing.split() if existing else []
+    # Always drop any stale proxy / resolver flags inherited from an older File Cleaner instance
+    managed_prefixes = (
+        "--proxy-server=",
+        "--proxy-bypass-list=",
+        "--host-resolver-rules=",
+        "--force-webrtc-ip-handling-policy=",
+        "--disable-quic",
+    )
+    tokens = [tok for tok in tokens if not tok.startswith(managed_prefixes)]
+    tokens.append(f"--proxy-server=http://127.0.0.1:{port}")
+    tokens.append("--proxy-bypass-list=<-loopback>")
+    tokens.append("--disable-quic")
+    tokens.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(tokens)
 
 
 def configure_qtwebengine_remote_debugging() -> int:

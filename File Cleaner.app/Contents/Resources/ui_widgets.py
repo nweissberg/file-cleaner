@@ -402,6 +402,24 @@ def make_ui_icon(name: str, color: str | QColor, size: int = 15) -> QIcon:
         for cy in (3.6, 8.0, 12.4):
             painter.drawEllipse(QRectF(6.9, cy - 1.1, 2.2, 2.2))
 
+    elif name == "incognito":
+        # Classic incognito hat + glasses silhouette
+        hat = QPainterPath()
+        hat.moveTo(4.4, 6.4)
+        hat.lineTo(5.6, 2.5)
+        hat.lineTo(10.4, 2.5)
+        hat.lineTo(11.6, 6.4)
+        hat.closeSubpath()
+        painter.setBrush(qcolor)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawPath(hat)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(stroke)
+        painter.drawLine(QPointF(1.8, 6.6), QPointF(14.2, 6.6))
+        painter.drawEllipse(QRectF(2.8, 8.6, 4.4, 4.4))
+        painter.drawEllipse(QRectF(8.8, 8.6, 4.4, 4.4))
+        painter.drawLine(QPointF(7.2, 10.6), QPointF(8.8, 10.6))
+
     else:
         painter.drawEllipse(QRectF(4.5, 4.5, 7.0, 7.0))
 

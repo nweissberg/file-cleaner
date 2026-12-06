@@ -41,21 +41,28 @@ from PySide6.QtCore import (
     QVariantAnimation,
 )
 from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QMouseEvent, QPixmap, QShortcut, QWheelEvent
-from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QComboBox,
     QCompleter,
+    QDialog,
     QFileDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QStackedWidget,
     QVBoxLayout,
@@ -88,6 +95,10 @@ try:
         qWebEngineChromiumVersion,
     )
     try:
+        from PySide6.QtWebEngineCore import QWebEngineUrlRequestInterceptor
+    except ImportError:
+        QWebEngineUrlRequestInterceptor = None
+    try:
         from PySide6.QtWebEngineCore import QWebEnginePermission
     except ImportError:
         QWebEnginePermission = None
@@ -98,6 +109,7 @@ except ImportError:
     QWebEngineProfile = None
     QWebEngineScript = None
     QWebEngineSettings = None
+    QWebEngineUrlRequestInterceptor = None
     QWebEnginePermission = None
     qWebEngineChromiumVersion = None
 
@@ -112,6 +124,7 @@ from browser_mcp_bridge import (
     TELEMETRY_INJECT_JS,
     TabTelemetry,
 )
+import browser_privacy
 from pointer_lock import (
     handle_pointer_lock_console,
     install_pointer_lock_script,
@@ -181,8 +194,35 @@ def chromium_version_string() -> str:
     return "Chromium"
 
 
-def normalize_address(raw_text: str) -> QUrl | None:
-    """Convert Omnibox input (URL, localhost, local file path, or search terms) to a QUrl."""
+def _incognito_search_url(query: str, scope: str = "web") -> QUrl:
+    """Build a privacy-preserving search URL across private web, Tor .onion, independent index, or archives."""
+    q = (query or "").strip()
+    low = q.lower()
+    for prefix, mapped in (
+        ("onion:", "onion"),
+        ("tor:", "onion"),
+        ("archive:", "archive"),
+        ("wayback:", "archive"),
+        ("brave:", "independent"),
+        ("ddg:", "web"),
+    ):
+        if low.startswith(prefix):
+            scope = mapped
+            q = q[len(prefix):].strip()
+            break
+    if scope == "onion":
+        return QUrl(f"https://ahmia.fi/search/?q={quote_plus(q)}")
+    if scope == "independent":
+        return QUrl(f"https://search.brave.com/search?q={quote_plus(q)}")
+    if scope == "archive":
+        if " " not in q and "." in q:
+            return QUrl(f"https://web.archive.org/web/*/{q}")
+        return QUrl(f"https://archive.org/search?query={quote_plus(q)}")
+    return QUrl(f"https://duckduckgo.com/?q={quote_plus(q)}")
+
+
+def normalize_address(raw_text: str, *, incognito: bool = False, incognito_scope: str = "web") -> QUrl | None:
+    """Convert Omnibox input (URL, .onion, localhost, local file path, or search terms) to a QUrl."""
     text = (raw_text or "").strip()
     if not text:
         return None
@@ -201,10 +241,16 @@ def normalize_address(raw_text: str) -> QUrl | None:
             return QUrl.fromLocalFile(str(candidate.resolve()))
 
     if " " not in text:
+        onion_host = text.split("/")[0].split("?")[0].split("#")[0].lower()
+        if onion_host.endswith(".onion") or ".onion:" in onion_host:
+            return QUrl(f"http://{text}")
         if _LOCALHOST_RE.match(text) or _IPV4_RE.match(text):
             return QUrl(f"http://{text}")
         if _DOMAIN_RE.match(text):
             return QUrl(f"https://{text}")
+
+    if incognito:
+        return _incognito_search_url(text, incognito_scope)
 
     # Fallback: Google search just like Chrome's Omnibox
     return QUrl(f"https://www.google.com/search?q={quote_plus(text)}")
@@ -224,14 +270,17 @@ def _configure_chromium_profile(profile: "QWebEngineProfile") -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
     storage_dir.mkdir(parents=True, exist_ok=True)
 
-    profile.setCachePath(str(cache_dir))
-    profile.setPersistentStoragePath(str(storage_dir))
-    if hasattr(profile, "setHttpCacheType"):
-        profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
-    if hasattr(profile, "setPersistentCookiesPolicy"):
-        profile.setPersistentCookiesPolicy(
-            QWebEngineProfile.PersistentCookiesPolicy.AllowPersistentCookies
-        )
+    try:
+        profile.setCachePath(str(cache_dir))
+        profile.setPersistentStoragePath(str(storage_dir))
+        if hasattr(profile, "setHttpCacheType"):
+            profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
+        if hasattr(profile, "setPersistentCookiesPolicy"):
+            profile.setPersistentCookiesPolicy(
+                QWebEngineProfile.PersistentCookiesPolicy.AllowPersistentCookies
+            )
+    except Exception:
+        pass
 
     # Strip the QtWebEngine token so strict web apps treat this identically to desktop Chrome
     ua = profile.httpUserAgent() or ""
@@ -296,8 +345,79 @@ def _configure_chromium_profile(profile: "QWebEngineProfile") -> None:
                 bot_script.setRunsOnSubFrames(False)
                 scripts.insert(bot_script)
             install_pointer_lock_script(scripts)
+            _install_fingerprint_script(profile, fingerprint=browser_privacy.router().fingerprint_for_normal())
         except Exception:
             pass
+
+
+def _install_fingerprint_script(profile, *, fingerprint: bool) -> None:
+    if QWebEngineScript is None or not hasattr(profile, "scripts"):
+        return
+    scripts = profile.scripts()
+    found = scripts.find("file_cleaner_fingerprint")
+    if isinstance(found, (list, tuple)):
+        matches = [s for s in found if s is not None and not getattr(s, "isNull", lambda: False)() and s.name()]
+    elif found is not None and not getattr(found, "isNull", lambda: False)() and found.name():
+        matches = [found]
+    else:
+        matches = []
+    present = bool(matches)
+    if fingerprint and not present:
+        script = QWebEngineScript()
+        script.setName("file_cleaner_fingerprint")
+        script.setSourceCode(browser_privacy.FINGERPRINT_JS)
+        script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+        script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        script.setRunsOnSubFrames(True)
+        scripts.insert(script)
+    elif not fingerprint and present:
+        for item in matches:
+            try:
+                scripts.remove(item)
+            except Exception:
+                pass
+
+
+def _tighten_incognito_settings(settings) -> None:
+    if settings is None or QWebEngineSettings is None:
+        return
+    attr = QWebEngineSettings.WebAttribute
+    for name in ("AllowRunningInsecureContent", "HyperlinkAuditingEnabled", "DnsPrefetchEnabled"):
+        enum_val = getattr(attr, name, None)
+        if enum_val is not None:
+            try:
+                settings.setAttribute(enum_val, False)
+            except Exception:
+                pass
+
+
+if QWebEngineUrlRequestInterceptor is not None:
+    class _IncognitoInterceptor(QWebEngineUrlRequestInterceptor):
+        _STRIP_HEADERS = (
+            b"Referer",
+            b"Sec-CH-UA",
+            b"Sec-CH-UA-Mobile",
+            b"Sec-CH-UA-Platform",
+            b"Sec-CH-UA-Platform-Version",
+            b"Sec-CH-UA-Full-Version-List",
+            b"Sec-CH-UA-Arch",
+            b"Sec-CH-UA-Model",
+            b"X-Client-Data",
+            b"DNT",
+        )
+
+        def interceptRequest(self, info) -> None:
+            for header in self._STRIP_HEADERS:
+                try:
+                    info.setHttpHeader(header, b"")
+                except Exception:
+                    pass
+            try:
+                info.setHttpHeader(b"Accept-Language", b"en-US,en;q=0.9")
+            except Exception:
+                pass
+else:
+    _IncognitoInterceptor = None
 
 
 def _apply_browser_settings(settings) -> None:
@@ -336,7 +456,6 @@ def _apply_browser_settings(settings) -> None:
                 settings.setAttribute(enum_val, True)
             except Exception:
                 pass
-    # Allow media playback on user click / standard web playback
     playback = getattr(attr, "PlaybackRequiresUserGesture", None)
     if playback is not None:
         try:
@@ -855,12 +974,33 @@ if QWebEnginePage is not None:
             self._tab = tab
             self._location_dialog = None
             self.fullScreenRequested.connect(self._on_fullscreen_requested)
+            if hasattr(self, "proxyAuthenticationRequired"):
+                self.proxyAuthenticationRequired.connect(self._on_proxy_auth)
             if QWebEnginePermission is not None and hasattr(self, "permissionRequested"):
                 self.permissionRequested.connect(self._on_permission_requested)
             else:
                 self.featurePermissionRequested.connect(self._on_feature_permission)
 
+        def _on_proxy_auth(self, _request_url, authenticator, _proxy_host) -> None:
+            if getattr(self._tab, "incognito", False):
+                user = getattr(self._tab, "incognito_id", "") or "incognito"
+            else:
+                user = "direct"
+            authenticator.setUser(user)
+            authenticator.setPassword(browser_privacy.router().proxy_secret())
+
         def acceptNavigationRequest(self, url: QUrl, nav_type, is_main_frame: bool) -> bool:
+            # Handle Incognito Start Page search & scope switching
+            if is_main_frame and self._tab.is_newtab and url.scheme().lower() == "fc-incognito":
+                from urllib.parse import parse_qs
+                qs = parse_qs(url.query())
+                scope = (qs.get("scope") or ["all"])[0]
+                query = (qs.get("q") or [""])[0].strip()
+                self._browser._incognito_search_scope = scope
+                if query:
+                    self._browser._run_incognito_search(self._tab, query, scope)
+                return False
+
             # Handle internal New Tab actions (Chromium update check / install / relaunch)
             if is_main_frame and self._tab.is_newtab and url.scheme().lower() == "fc-browser":
                 action = (url.host() or url.path().lstrip("/")).lower()
@@ -876,8 +1016,10 @@ if QWebEnginePage is not None:
 
             # Allow web apps (e.g. Imaginy's QR/Phone sign-in handoff) to request opening
             # an approval link directly in macOS's default browser (Safari / Chrome).
+            # Never hand off outside File Cleaner from an Incognito tab.
             if (
                 is_main_frame
+                and not getattr(self._tab, "incognito", False)
                 and url.scheme().lower() in ("http", "https")
                 and "openExternal=1" in url.query()
             ):
@@ -888,7 +1030,36 @@ if QWebEnginePage is not None:
                 if self._tab.is_newtab or not self._tab.view.url().toString() or self._tab.view.url().toString() == _NEWTAB_URL:
                     QTimer.singleShot(0, lambda t=self._tab: self._browser._close_empty_handoff_tab(t))
                 return False
+            if self._reject_incognito_navigation(url, is_main_frame):
+                return False
             return super().acceptNavigationRequest(url, nav_type, is_main_frame)
+
+        def _reject_incognito_navigation(self, url: QUrl, is_main_frame: bool) -> bool:
+            host = (url.host() or "").lower()
+            scheme = url.scheme().lower()
+            if host.endswith(".onion") and not browser_privacy.router().route_is_tor():
+                return True
+            incognito = bool(getattr(self._tab, "incognito", False))
+            if not incognito or scheme != "http" or host.endswith(".onion"):
+                return False
+            if is_main_frame and self._tab.view is not None:
+                upgraded = QUrl(url)
+                upgraded.setScheme("https")
+                view = self._tab.view
+                QTimer.singleShot(0, lambda u=upgraded, v=view: v.setUrl(u))
+            return True
+
+        def certificateError(self, error) -> bool:
+            if getattr(self._tab, "incognito", False):
+                try:
+                    error.rejectCertificate()
+                except Exception:
+                    pass
+                return False
+            try:
+                return bool(super().certificateError(error))
+            except Exception:
+                return False
 
         def javaScriptConsoleMessage(self, level, message, lineNumber, sourceID):
             if isinstance(message, str) and handle_pointer_lock_console(self, message):
@@ -952,6 +1123,7 @@ if QWebEnginePage is not None:
                 url=None,
                 switch=not background,
                 load_newtab_page=False,
+                incognito=bool(getattr(self._tab, "incognito", False)),
             )
             return new_tab.view.page()
 
@@ -1001,6 +1173,7 @@ class _BrowserTab(QWidget):
         *,
         tab_id: str = "tab-1",
         is_file_preview: bool = False,
+        incognito: bool = False,
         parent=None,
     ):
         super().__init__(parent)
@@ -1010,6 +1183,9 @@ class _BrowserTab(QWidget):
         self.telemetry = TabTelemetry(tab_id)
         self._cdp_target_id: str | None = None
         self.is_file_preview = is_file_preview
+        self.incognito = incognito
+        self.incognito_id = f"incognito-{tab_id}" if incognito else ""
+        self._owned_incognito_profile = None
         self.is_newtab = False
         self.in_pip = False
         self._pip_bar_index: int | None = None
@@ -1214,6 +1390,1076 @@ class _BrowserTab(QWidget):
             if page is not None:
                 page.deleteLater()
             self.view = None
+        owned = getattr(self, "_owned_incognito_profile", None)
+        if owned is not None:
+            self._owned_incognito_profile = None
+            QTimer.singleShot(0, owned.deleteLater)
+
+
+class _PrivacyDialog(QDialog):
+    """Minimal Incognito configuration dialog with one-click Terminal setup and optional node chain."""
+
+    def __init__(self, browser: "ChromiumBrowserWidget"):
+        super().__init__(browser)
+        self.browser = browser
+        self.setObjectName("PrivacyDialog")
+        self.setWindowTitle("Incognito Mode")
+        self.setMinimumWidth(400)
+        self._loading = False
+        self._installing_tool = ""
+        self._exit_pill: QLabel | None = None
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        # --- Compact Header ---
+        header_row = QHBoxLayout()
+        header_row.setSpacing(10)
+        self._header_icon = QLabel(self)
+        self._header_icon.setFixedSize(26, 26)
+        self._header_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._header_icon.setObjectName("PrivacyDlgIcon")
+        header_row.addWidget(self._header_icon)
+
+        title_lbl = QLabel("Incognito Mode", self)
+        title_lbl.setObjectName("PrivacyDlgTitle")
+        header_row.addWidget(title_lbl, 1)
+        root.addLayout(header_row)
+
+        # --- Live Status Pill ---
+        self.status = QLabel(self)
+        self.status.setObjectName("PrivacyDlgStatus")
+        self.status.setWordWrap(True)
+        self.status.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        root.addWidget(self.status)
+
+        # --- Simple Route Picker (Tor / VPN / VPN → Tor) ---
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(8)
+        self._mode_buttons: dict[str, QPushButton] = {}
+        for key, label in (("tor", "Tor"), ("vpn", "VPN"), ("vpn+tor", "VPN → Tor")):
+            btn = QPushButton(label, self)
+            btn.setProperty("role", "mode_pill")
+            btn.setCheckable(True)
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setMinimumHeight(32)
+            btn.clicked.connect(lambda _checked=False, k=key: self._pick_simple_mode(k))
+            mode_row.addWidget(btn, 1)
+            self._mode_buttons[key] = btn
+        root.addLayout(mode_row)
+
+        # --- Exit Country & ISP Bridge Toggle (shown when Tor or VPN → Tor is selected) ---
+        self.tor_bar = QWidget(self)
+        tor_col = QVBoxLayout(self.tor_bar)
+        tor_col.setContentsMargins(0, 0, 0, 0)
+        tor_col.setSpacing(8)
+        tor_row = QHBoxLayout()
+        tor_row.setSpacing(8)
+        country_lbl = QLabel("Country", self.tor_bar)
+        country_lbl.setObjectName("PrivacyFieldLabel")
+        tor_row.addWidget(country_lbl)
+        self.country = QComboBox(self.tor_bar)
+        for code, label in browser_privacy.EXIT_COUNTRIES:
+            self.country.addItem(label, code)
+        self.country.currentIndexChanged.connect(self._country_changed)
+        tor_row.addWidget(self.country, 1)
+        tor_col.addLayout(tor_row)
+
+        self.bridge_check = QCheckBox("Hide Tor from ISP (Snowflake bridge)", self.tor_bar)
+        self.bridge_check.toggled.connect(self._bridge_toggled)
+        tor_col.addWidget(self.bridge_check)
+        root.addWidget(self.tor_bar)
+
+        # --- One-Click Terminal Installers (auto-hidden once installed!) ---
+        self.install_frame = QFrame(self)
+        self.install_frame.setObjectName("PrivacyCard")
+        self.install_frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        install_layout = QVBoxLayout(self.install_frame)
+        install_layout.setContentsMargins(10, 8, 10, 10)
+        install_layout.setSpacing(8)
+
+        install_btns = QHBoxLayout()
+        install_btns.setSpacing(8)
+
+        self.install_brew_btn = QPushButton("Install Homebrew", self.install_frame)
+        self.install_brew_btn.setProperty("role", "dlg_pill")
+        self.install_brew_btn.setAutoDefault(False)
+        self.install_brew_btn.setMinimumHeight(30)
+        self.install_brew_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.install_brew_btn.clicked.connect(lambda: self._install_tool("homebrew", "Homebrew"))
+        install_btns.addWidget(self.install_brew_btn)
+
+        self.install_tor_btn = QPushButton("Install Tor", self.install_frame)
+        self.install_tor_btn.setProperty("role", "dlg_pill")
+        self.install_tor_btn.setAutoDefault(False)
+        self.install_tor_btn.setMinimumHeight(30)
+        self.install_tor_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.install_tor_btn.clicked.connect(lambda: self._install_tool("tor", "Tor"))
+        install_btns.addWidget(self.install_tor_btn, 1)
+
+        self.install_vpn_btn = QPushButton("Install VPN", self.install_frame)
+        self.install_vpn_btn.setProperty("role", "dlg_pill")
+        self.install_vpn_btn.setAutoDefault(False)
+        self.install_vpn_btn.setMinimumHeight(30)
+        self.install_vpn_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.install_vpn_btn.clicked.connect(lambda: self._install_tool("vpn", "VPN (WireGuard)"))
+        install_btns.addWidget(self.install_vpn_btn, 1)
+
+        self.install_bridges_btn = QPushButton("Install Bridges", self.install_frame)
+        self.install_bridges_btn.setProperty("role", "dlg_pill")
+        self.install_bridges_btn.setAutoDefault(False)
+        self.install_bridges_btn.setMinimumHeight(30)
+        self.install_bridges_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.install_bridges_btn.clicked.connect(lambda: self._install_tool("bridges", "Tor Bridges"))
+        install_btns.addWidget(self.install_bridges_btn, 1)
+
+        self.install_all_btn = QPushButton("Install Both", self.install_frame)
+        self.install_all_btn.setProperty("role", "dlg_pill")
+        self.install_all_btn.setAutoDefault(False)
+        self.install_all_btn.setMinimumHeight(30)
+        self.install_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.install_all_btn.clicked.connect(lambda: self._install_tool("all", "Tor & VPN"))
+        install_btns.addWidget(self.install_all_btn, 1)
+
+        install_layout.addLayout(install_btns)
+
+        self.install_note = QLabel(self.install_frame)
+        self.install_note.setObjectName("PrivacyDlgMuted")
+        self.install_note.setWordWrap(True)
+        self.install_note.setVisible(False)
+        install_layout.addWidget(self.install_note)
+
+        root.addWidget(self.install_frame)
+
+        # --- Primary Actions ---
+        action_row = QHBoxLayout()
+        action_row.setSpacing(8)
+
+        self.toggle_incog_btn = QPushButton("New Incognito Tab", self)
+        self.toggle_incog_btn.setProperty("role", "dlg_primary")
+        self.toggle_incog_btn.setAutoDefault(False)
+        self.toggle_incog_btn.setDefault(False)
+        self.toggle_incog_btn.setMinimumHeight(34)
+        self.toggle_incog_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle_incog_btn.clicked.connect(self._toggle_incognito_from_dialog)
+        action_row.addWidget(self.toggle_incog_btn, 2)
+
+        self.new_ip_btn = QPushButton("New IP", self)
+        self.new_ip_btn.setProperty("role", "dlg_pill")
+        self.new_ip_btn.setAutoDefault(False)
+        self.new_ip_btn.setDefault(False)
+        self.new_ip_btn.setMinimumHeight(34)
+        self.new_ip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.new_ip_btn.clicked.connect(self._new_ip_action)
+        action_row.addWidget(self.new_ip_btn, 1)
+
+        root.addLayout(action_row)
+
+        # --- One-Click Official Tor Browser ---
+        self.tor_browser_btn = QPushButton("Install Tor Browser (Max Anonymity)", self)
+        self.tor_browser_btn.setProperty("role", "dlg_pill")
+        self.tor_browser_btn.setAutoDefault(False)
+        self.tor_browser_btn.setDefault(False)
+        self.tor_browser_btn.setMinimumHeight(30)
+        self.tor_browser_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tor_browser_btn.clicked.connect(self._tor_browser_action)
+        root.addWidget(self.tor_browser_btn)
+
+        # --- Collapsible Advanced Section (Visual Node Chain, hidden by default) ---
+        self.advanced_toggle = QPushButton("▸ Advanced", self)
+        self.advanced_toggle.setObjectName("PrivacyAdvToggle")
+        self.advanced_toggle.setFlat(True)
+        self.advanced_toggle.setAutoDefault(False)
+        self.advanced_toggle.setDefault(False)
+        self.advanced_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.advanced_toggle.clicked.connect(self._toggle_advanced)
+        root.addWidget(self.advanced_toggle)
+
+        self.advanced_scroll = QScrollArea(self)
+        self.advanced_scroll.setObjectName("PrivacyAdvScroll")
+        self.advanced_scroll.setWidgetResizable(True)
+        self.advanced_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.advanced_scroll.setMinimumHeight(240)
+        self.advanced_scroll.setMaximumHeight(380)
+        self.advanced_scroll.setVisible(False)
+
+        adv = QWidget(self.advanced_scroll)
+        adv.setObjectName("PrivacyAdvBody")
+        adv_layout = QVBoxLayout(adv)
+        adv_layout.setContentsMargins(2, 4, 4, 6)
+        adv_layout.setSpacing(8)
+
+        # Visual Node Chain Container
+        self._node_chain_host = QWidget(adv)
+        self._node_chain_layout = QVBoxLayout(self._node_chain_host)
+        self._node_chain_layout.setContentsMargins(0, 0, 0, 0)
+        self._node_chain_layout.setSpacing(0)
+        adv_layout.addWidget(self._node_chain_host)
+
+        # Connect Next Node Bar
+        add_bar = QHBoxLayout()
+        add_bar.setSpacing(6)
+        for label, slot in (
+            ("+ Proxy", self._add_blank_proxy_node),
+            ("+ Device", self._add_blank_device_node),
+            ("VPN Hub", self._toggle_vpn_card),
+            ("Bridges", self._toggle_custom_bridge_card),
+        ):
+            btn = QPushButton(label, adv)
+            btn.setProperty("role", "dlg_pill")
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(slot)
+            add_bar.addWidget(btn, 1)
+        adv_layout.addLayout(add_bar)
+
+        # Optional Custom obfs4 / Snowflake Bridges Card
+        self.custom_bridge_card = QFrame(adv)
+        self.custom_bridge_card.setObjectName("PrivacyNodeCard")
+        cb_layout = QVBoxLayout(self.custom_bridge_card)
+        cb_layout.setContentsMargins(10, 8, 10, 10)
+        cb_layout.setSpacing(6)
+        cb_hdr = QLabel("Custom Tor Bridges (obfs4 / snowflake)", self.custom_bridge_card)
+        cb_hdr.setObjectName("PrivacySectionTitle")
+        cb_layout.addWidget(cb_hdr)
+        self.custom_bridges_edit = QPlainTextEdit(self.custom_bridge_card)
+        self.custom_bridges_edit.setPlaceholderText("Paste obfs4 bridge lines from bridges.torproject.org…")
+        self.custom_bridges_edit.setMaximumHeight(72)
+        cb_layout.addWidget(self.custom_bridges_edit)
+        cb_btns = QHBoxLayout()
+        cb_btns.setSpacing(6)
+        save_cb = QPushButton("Use Custom Bridges", self.custom_bridge_card)
+        save_cb.setProperty("role", "dlg_pill")
+        save_cb.setAutoDefault(False)
+        save_cb.clicked.connect(self._save_custom_bridges)
+        cb_btns.addWidget(save_cb, 1)
+        install_cb = QPushButton("Install obfs4 / Snowflake", self.custom_bridge_card)
+        install_cb.setProperty("role", "dlg_pill")
+        install_cb.setAutoDefault(False)
+        install_cb.clicked.connect(lambda: self._install_tool("bridges", "Tor Bridges"))
+        cb_btns.addWidget(install_cb, 1)
+        cb_layout.addLayout(cb_btns)
+        self.custom_bridge_card.setVisible(False)
+        adv_layout.addWidget(self.custom_bridge_card)
+
+        # Optional WireGuard VPN Hub Card
+        self.vpn_card = QFrame(adv)
+        self.vpn_card.setObjectName("PrivacyNodeCard")
+        vpn_layout = QVBoxLayout(self.vpn_card)
+        vpn_layout.setContentsMargins(10, 8, 10, 10)
+        vpn_layout.setSpacing(6)
+        vpn_hdr = QLabel("WireGuard VPN Hub", self.vpn_card)
+        vpn_hdr.setObjectName("PrivacySectionTitle")
+        vpn_layout.addWidget(vpn_hdr)
+        self.vpn_host = QLineEdit(self.vpn_card)
+        self.vpn_host.setPlaceholderText("Hub public IP or domain")
+        self.vpn_port = QLineEdit(self.vpn_card)
+        self.vpn_port.setPlaceholderText("51820")
+        self.vpn_port.setFixedWidth(74)
+        vpn_row = QHBoxLayout()
+        vpn_row.setSpacing(6)
+        vpn_row.addWidget(self.vpn_host, 1)
+        vpn_row.addWidget(self.vpn_port)
+        vpn_layout.addLayout(vpn_row)
+        vpn_buttons = QHBoxLayout()
+        vpn_buttons.setSpacing(6)
+        for label, slot in (
+            ("Generate", self._generate_wg),
+            ("Start", lambda: self._start_tunnel(False)),
+            ("Stop", self._stop_tunnel),
+        ):
+            button = QPushButton(label, self.vpn_card)
+            button.setProperty("role", "dlg_pill")
+            button.setAutoDefault(False)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(slot)
+            vpn_buttons.addWidget(button, 1)
+        vpn_layout.addLayout(vpn_buttons)
+        self.configs = QPlainTextEdit(self.vpn_card)
+        self.configs.setReadOnly(True)
+        self.configs.setMaximumHeight(84)
+        vpn_layout.addWidget(self.configs)
+        self.vpn_card.setVisible(False)
+        adv_layout.addWidget(self.vpn_card)
+
+        adv_layout.addStretch(1)
+
+        self.advanced_scroll.setWidget(adv)
+        root.addWidget(self.advanced_scroll, 1)
+
+        self._draft_nodes: list[dict] = []
+        self.apply_theme()
+        self.refresh(browser_privacy.router().snapshot())
+        self.adjustSize()
+
+    def apply_theme(self) -> None:
+        c = getattr(getattr(self.browser, "app", None), "colors", None) or {
+            "window": "#1E222B",
+            "surface": "#252A36",
+            "alternate": "#202530",
+            "line": "#353C4B",
+            "text": "#E6EAF2",
+            "muted": "#98A2B3",
+            "accent": "#4A86F7",
+            "accent_hover": "#5B94FF",
+            "selected_text": "#FFFFFF",
+            "button_bg": "#2B3140",
+            "button_hover": "#353D4F",
+            "button_border": "#3E475B",
+        }
+        self._header_icon.setPixmap(make_ui_icon("incognito", c["accent"], 18).pixmap(18, 18))
+        self.setStyleSheet(f"""
+            QDialog#PrivacyDialog {{
+                background: {c["window"]};
+                color: {c["text"]};
+            }}
+            #PrivacyDlgIcon {{
+                background: {c["surface"]};
+                border: 1px solid {c["line"]};
+                border-radius: 8px;
+            }}
+            #PrivacyDlgTitle {{
+                font-size: 15px;
+                font-weight: 700;
+                color: {c["text"]};
+                background: transparent;
+            }}
+            #PrivacyDlgMuted {{
+                font-size: 11.5px;
+                color: {c["muted"]};
+                background: transparent;
+            }}
+            #PrivacyDlgStatus {{
+                font-size: 12px;
+                font-weight: 600;
+                color: {c["text"]};
+                background: {c["surface"]};
+                border: 1px solid {c["line"]};
+                border-radius: 8px;
+                padding: 8px 11px;
+            }}
+            #PrivacyCard {{
+                background: {c["surface"]};
+                border: 1px solid {c["line"]};
+                border-radius: 10px;
+            }}
+            #PrivacyNodeCard {{
+                background: {c["surface"]};
+                border: 1px solid {c["line"]};
+                border-radius: 10px;
+            }}
+            #PrivacyNodeEndpoint {{
+                background: {c["alternate"]};
+                border: 1px solid {c["line"]};
+                border-radius: 14px;
+                padding: 5px 12px;
+                font-size: 11.5px;
+                font-weight: 600;
+                color: {c["text"]};
+            }}
+            #PrivacyNodeArrow {{
+                color: {c["accent"]};
+                font-size: 12px;
+                font-weight: 700;
+                background: transparent;
+                padding: 1px 0;
+            }}
+            QPushButton[role="node_mini"] {{
+                background: {c["button_bg"]};
+                color: {c["text"]};
+                border: 1px solid {c["button_border"]};
+                border-radius: 5px;
+                padding: 2px 7px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QPushButton[role="node_mini"]:hover {{
+                background: {c["button_hover"]};
+            }}
+            #PrivacySectionTitle {{
+                font-size: 12px;
+                font-weight: 600;
+                color: {c["text"]};
+                background: transparent;
+            }}
+            #PrivacyFieldLabel, QLabel {{
+                color: {c["text"]};
+                background: transparent;
+            }}
+            QPushButton[role="mode_pill"] {{
+                background: {c["button_bg"]};
+                color: {c["text"]};
+                border: 1px solid {c["button_border"]};
+                border-radius: 7px;
+                padding: 6px 12px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton[role="mode_pill"]:hover {{
+                background: {c["button_hover"]};
+            }}
+            QPushButton[role="mode_pill"]:checked {{
+                background: {c["accent"]};
+                color: {c["selected_text"]};
+                border: 1px solid {c["accent"]};
+            }}
+            QPushButton[role="dlg_pill"] {{
+                background: {c["button_bg"]};
+                color: {c["text"]};
+                border: 1px solid {c["button_border"]};
+                border-radius: 7px;
+                padding: 6px 12px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton[role="dlg_pill"]:hover {{
+                background: {c["button_hover"]};
+            }}
+            QPushButton[role="dlg_pill"][installed="true"] {{
+                border: 1px solid {c["accent"]};
+                color: {c["accent"]};
+            }}
+            QPushButton[role="dlg_primary"] {{
+                background: {c["accent"]};
+                color: {c["selected_text"]};
+                border: 1px solid {c["accent"]};
+                border-radius: 7px;
+                padding: 7px 14px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton[role="dlg_primary"]:hover {{
+                background: {c["accent_hover"]};
+            }}
+            QPushButton#PrivacyAdvToggle {{
+                text-align: left;
+                color: {c["muted"]};
+                background: transparent;
+                border: none;
+                font-size: 12px;
+                font-weight: 500;
+                padding: 4px 2px;
+            }}
+            QPushButton#PrivacyAdvToggle:hover {{
+                color: {c["text"]};
+            }}
+            QScrollArea#PrivacyAdvScroll, QWidget#PrivacyAdvBody {{
+                background: transparent;
+                border: none;
+            }}
+            QComboBox, QSpinBox, QLineEdit, QPlainTextEdit, QListWidget {{
+                background: {c["window"]};
+                color: {c["text"]};
+                border: 1px solid {c["line"]};
+                border-radius: 6px;
+                padding: 5px 8px;
+                font-size: 12px;
+            }}
+            QComboBox:focus, QSpinBox:focus, QLineEdit:focus, QPlainTextEdit:focus {{
+                border: 1px solid {c["accent"]};
+            }}
+            QCheckBox {{
+                color: {c["text"]};
+                font-size: 12px;
+                spacing: 6px;
+            }}
+        """)
+
+    def _toggle_advanced(self) -> None:
+        opening = not self.advanced_scroll.isVisible()
+        self.advanced_scroll.setVisible(opening)
+        self.advanced_toggle.setText("▾ Advanced" if opening else "▸ Advanced")
+        self.adjustSize()
+
+    def _toggle_vpn_card(self) -> None:
+        self.vpn_card.setVisible(not self.vpn_card.isVisible())
+
+    def _toggle_custom_bridge_card(self) -> None:
+        self.custom_bridge_card.setVisible(not self.custom_bridge_card.isVisible())
+
+    def _bridge_toggled(self, checked: bool) -> None:
+        if self._loading:
+            return
+        snap = browser_privacy.router().snapshot()
+        if checked and not snap.get("snowflake_installed"):
+            answer = QMessageBox.question(
+                self,
+                "Install Tor Bridges",
+                "Snowflake bridge isn’t installed yet. Install it now in File Cleaner’s Terminal?",
+            )
+            with QSignalBlocker(self.bridge_check):
+                self.bridge_check.setChecked(False)
+            if answer == QMessageBox.StandardButton.Yes:
+                self._install_tool("bridges", "Tor Bridges")
+            return
+        browser_privacy.router().set_bridge_mode("snowflake" if checked else "off")
+        self.refresh_live_status(browser_privacy.router().snapshot())
+
+    def _save_custom_bridges(self) -> None:
+        text = self.custom_bridges_edit.toPlainText().strip()
+        router = browser_privacy.router()
+        router.set_custom_bridges(text)
+        router.set_bridge_mode("custom" if text else "off")
+        self.refresh_live_status(router.snapshot())
+
+    def _tor_browser_action(self) -> None:
+        if browser_privacy.find_tor_browser():
+            err = browser_privacy.launch_tor_browser()
+            if err:
+                QMessageBox.information(self, "Tor Browser", err)
+            return
+        self._install_tool("tor-browser", "Tor Browser")
+
+    def _toggle_incognito_from_dialog(self) -> None:
+        browser_privacy.router().mark_incognito_configured(True)
+        self.browser.open_incognito()
+        self.refresh_live_status(browser_privacy.router().snapshot())
+
+    def _new_ip_action(self) -> None:
+        if self.browser.is_incognito_active():
+            self.browser.new_identity()
+        else:
+            browser_privacy.router().new_circuit()
+        self.refresh_live_status(browser_privacy.router().snapshot())
+
+    def _add_blank_proxy_node(self) -> None:
+        self._draft_nodes.append({"type": "socks", "host": "", "port": "1080", "user": "", "password": ""})
+        self._rebuild_node_chain(browser_privacy.router().snapshot())
+
+    def _add_blank_device_node(self) -> None:
+        self._draft_nodes.append({"type": "device", "name": "", "kind": "cloud", "host": "", "port": "8443"})
+        self._rebuild_node_chain(browser_privacy.router().snapshot())
+
+    def _make_arrow(self, parent: QWidget) -> QLabel:
+        arrow = QLabel("↓", parent)
+        arrow.setObjectName("PrivacyNodeArrow")
+        arrow.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        return arrow
+
+    def _rebuild_node_chain(self, snap: dict) -> None:
+        while self._node_chain_layout.count():
+            item = self._node_chain_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        parent = self._node_chain_host
+        start_pill = QLabel("● This Mac  (Browser)", parent)
+        start_pill.setObjectName("PrivacyNodeEndpoint")
+        start_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._node_chain_layout.addWidget(start_pill)
+
+        hops = list(snap.get("hops") or [])
+        devices_by_id = {str(d.get("id") or ""): d for d in (snap.get("devices") or [])}
+
+        if not hops and not self._draft_nodes:
+            self._node_chain_layout.addWidget(self._make_arrow(parent))
+            empty_card = QFrame(parent)
+            empty_card.setObjectName("PrivacyNodeCard")
+            el = QVBoxLayout(empty_card)
+            el.setContentsMargins(10, 8, 10, 8)
+            empty_lbl = QLabel(
+                "Click + Proxy or + Device to chain custom hops.",
+                empty_card,
+            )
+            empty_lbl.setObjectName("PrivacyDlgMuted")
+            empty_lbl.setWordWrap(True)
+            empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            el.addWidget(empty_lbl)
+            self._node_chain_layout.addWidget(empty_card)
+
+        for idx, hop in enumerate(hops):
+            self._node_chain_layout.addWidget(self._make_arrow(parent))
+            self._node_chain_layout.addWidget(self._build_saved_node_card(parent, idx, len(hops), hop, devices_by_id))
+
+        for draft_idx, draft in enumerate(self._draft_nodes):
+            self._node_chain_layout.addWidget(self._make_arrow(parent))
+            self._node_chain_layout.addWidget(self._build_draft_node_card(parent, draft_idx, draft))
+
+        self._node_chain_layout.addWidget(self._make_arrow(parent))
+        exit_ip = snap.get("exit_ip") or ("Direct" if (snap.get("mode") or "direct") == "direct" else snap.get("mode"))
+        self._exit_pill = QLabel(f"● Internet Exit  ·  {exit_ip}", parent)
+        self._exit_pill.setObjectName("PrivacyNodeEndpoint")
+        self._exit_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._node_chain_layout.addWidget(self._exit_pill)
+
+    def _build_saved_node_card(self, parent: QWidget, idx: int, total: int, hop: dict, devices_by_id: dict) -> QFrame:
+        card = QFrame(parent)
+        card.setObjectName("PrivacyNodeCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        is_socks = hop.get("type") == "socks"
+        if is_socks:
+            title = QLabel(f"Node {idx + 1} · SOCKS5 Proxy", card)
+        else:
+            dev = devices_by_id.get(str(hop.get("id") or ""), {})
+            state = "● Online" if dev.get("online") else "○ Offline"
+            ip_txt = f" · {dev.get('ip')}" if dev.get("ip") else ""
+            title = QLabel(f"Node {idx + 1} · {dev.get('kind', 'device').title()} ({state}{ip_txt})", card)
+        title.setObjectName("PrivacySectionTitle")
+        hdr.addWidget(title, 1)
+
+        if idx > 0:
+            up_btn = QPushButton("↑", card)
+            up_btn.setProperty("role", "node_mini")
+            up_btn.setAutoDefault(False)
+            up_btn.clicked.connect(lambda _c=False, i=idx: self._move_hop_index(i, -1))
+            hdr.addWidget(up_btn)
+        if idx < total - 1:
+            dn_btn = QPushButton("↓", card)
+            dn_btn.setProperty("role", "node_mini")
+            dn_btn.setAutoDefault(False)
+            dn_btn.clicked.connect(lambda _c=False, i=idx: self._move_hop_index(i, 1))
+            hdr.addWidget(dn_btn)
+        rm_btn = QPushButton("×", card)
+        rm_btn.setProperty("role", "node_mini")
+        rm_btn.setAutoDefault(False)
+        rm_btn.clicked.connect(lambda _c=False, i=idx: self._remove_hop_index(i))
+        hdr.addWidget(rm_btn)
+        lay.addLayout(hdr)
+
+        if is_socks:
+            row1 = QHBoxLayout()
+            row1.setSpacing(6)
+            host_ed = QLineEdit(str(hop.get("host") or ""), card)
+            host_ed.setPlaceholderText("Proxy host / IP")
+            port_ed = QLineEdit(str(hop.get("port") or 1080), card)
+            port_ed.setPlaceholderText("1080")
+            port_ed.setFixedWidth(68)
+            row1.addWidget(host_ed, 1)
+            row1.addWidget(port_ed)
+            lay.addLayout(row1)
+
+            row2 = QHBoxLayout()
+            row2.setSpacing(6)
+            user_ed = QLineEdit(str(hop.get("user") or ""), card)
+            user_ed.setPlaceholderText("Username (optional)")
+            pass_ed = QLineEdit(str(hop.get("password") or ""), card)
+            pass_ed.setPlaceholderText("Password")
+            pass_ed.setEchoMode(QLineEdit.EchoMode.Password)
+            save_btn = QPushButton("Save", card)
+            save_btn.setProperty("role", "node_mini")
+            save_btn.setAutoDefault(False)
+            save_btn.clicked.connect(
+                lambda _c=False, i=idx, h=host_ed, p=port_ed, u=user_ed, pw=pass_ed: self._save_proxy_node(i, h, p, u, pw)
+            )
+            row2.addWidget(user_ed, 1)
+            row2.addWidget(pass_ed, 1)
+            row2.addWidget(save_btn)
+            lay.addLayout(row2)
+        else:
+            dev_id = str(hop.get("id") or "")
+            dev = devices_by_id.get(dev_id, {})
+            if dev.get("dial") or dev.get("host"):
+                row1 = QHBoxLayout()
+                row1.setSpacing(6)
+                name_ed = QLineEdit(str(dev.get("name") or ""), card)
+                name_ed.setPlaceholderText("Node name")
+                kind_cb = QComboBox(card)
+                for kind in ("cloud", "emulator", "phone", "computer"):
+                    kind_cb.addItem(kind, kind)
+                kidx = kind_cb.findData(dev.get("kind") or "cloud")
+                if kidx >= 0:
+                    kind_cb.setCurrentIndex(kidx)
+                row1.addWidget(name_ed, 1)
+                row1.addWidget(kind_cb)
+                lay.addLayout(row1)
+
+                row2 = QHBoxLayout()
+                row2.setSpacing(6)
+                host_ed = QLineEdit(str(dev.get("host") or ""), card)
+                host_ed.setPlaceholderText("Public host")
+                port_ed = QLineEdit(str(dev.get("port") or 8443), card)
+                port_ed.setPlaceholderText("8443")
+                port_ed.setFixedWidth(68)
+                save_btn = QPushButton("Save", card)
+                save_btn.setProperty("role", "node_mini")
+                save_btn.setAutoDefault(False)
+                save_btn.clicked.connect(
+                    lambda _c=False, did=dev_id, n=name_ed, k=kind_cb, h=host_ed, p=port_ed: self._save_device_node(did, n, k, h, p)
+                )
+                row2.addWidget(host_ed, 1)
+                row2.addWidget(port_ed)
+                row2.addWidget(save_btn)
+                lay.addLayout(row2)
+            else:
+                info = QLabel(f"Paired inbound device: {dev.get('name') or dev_id}", card)
+                info.setObjectName("PrivacyDlgMuted")
+                lay.addWidget(info)
+        return card
+
+    def _build_draft_node_card(self, parent: QWidget, draft_idx: int, draft: dict) -> QFrame:
+        card = QFrame(parent)
+        card.setObjectName("PrivacyNodeCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        is_socks = draft.get("type") == "socks"
+        title = QLabel("New SOCKS5 Proxy Node" if is_socks else "New Cloud VM / Device Node", card)
+        title.setObjectName("PrivacySectionTitle")
+        hdr.addWidget(title, 1)
+        cancel_btn = QPushButton("×", card)
+        cancel_btn.setProperty("role", "node_mini")
+        cancel_btn.setAutoDefault(False)
+        cancel_btn.clicked.connect(lambda _c=False, di=draft_idx: self._discard_draft_node(di))
+        hdr.addWidget(cancel_btn)
+        lay.addLayout(hdr)
+
+        if is_socks:
+            row1 = QHBoxLayout()
+            row1.setSpacing(6)
+            host_ed = QLineEdit(draft.get("host", ""), card)
+            host_ed.setPlaceholderText("Proxy host / IP")
+            port_ed = QLineEdit(draft.get("port", "1080"), card)
+            port_ed.setPlaceholderText("1080")
+            port_ed.setFixedWidth(68)
+            row1.addWidget(host_ed, 1)
+            row1.addWidget(port_ed)
+            lay.addLayout(row1)
+
+            row2 = QHBoxLayout()
+            row2.setSpacing(6)
+            user_ed = QLineEdit(draft.get("user", ""), card)
+            user_ed.setPlaceholderText("Username (optional)")
+            pass_ed = QLineEdit(draft.get("password", ""), card)
+            pass_ed.setPlaceholderText("Password")
+            pass_ed.setEchoMode(QLineEdit.EchoMode.Password)
+            connect_btn = QPushButton("Connect", card)
+            connect_btn.setProperty("role", "dlg_primary")
+            connect_btn.setAutoDefault(False)
+            connect_btn.clicked.connect(
+                lambda _c=False, di=draft_idx, h=host_ed, p=port_ed, u=user_ed, pw=pass_ed: self._commit_proxy_draft(di, h, p, u, pw)
+            )
+            row2.addWidget(user_ed, 1)
+            row2.addWidget(pass_ed, 1)
+            row2.addWidget(connect_btn)
+            lay.addLayout(row2)
+        else:
+            row1 = QHBoxLayout()
+            row1.setSpacing(6)
+            name_ed = QLineEdit(draft.get("name", ""), card)
+            name_ed.setPlaceholderText("Cloud VM / device name")
+            kind_cb = QComboBox(card)
+            for kind in ("cloud", "emulator", "phone", "computer"):
+                kind_cb.addItem(kind, kind)
+            row1.addWidget(name_ed, 1)
+            row1.addWidget(kind_cb)
+            lay.addLayout(row1)
+
+            row2 = QHBoxLayout()
+            row2.setSpacing(6)
+            host_ed = QLineEdit(draft.get("host", ""), card)
+            host_ed.setPlaceholderText("Public host / IP")
+            port_ed = QLineEdit(draft.get("port", "8443"), card)
+            port_ed.setPlaceholderText("8443")
+            port_ed.setFixedWidth(68)
+            connect_btn = QPushButton("Connect", card)
+            connect_btn.setProperty("role", "dlg_primary")
+            connect_btn.setAutoDefault(False)
+            connect_btn.clicked.connect(
+                lambda _c=False, di=draft_idx, n=name_ed, k=kind_cb, h=host_ed, p=port_ed: self._commit_device_draft(di, n, k, h, p)
+            )
+            row2.addWidget(host_ed, 1)
+            row2.addWidget(port_ed)
+            row2.addWidget(connect_btn)
+            lay.addLayout(row2)
+        return card
+
+    def _discard_draft_node(self, draft_idx: int) -> None:
+        if 0 <= draft_idx < len(self._draft_nodes):
+            self._draft_nodes.pop(draft_idx)
+        self._rebuild_node_chain(browser_privacy.router().snapshot())
+
+    def _commit_proxy_draft(self, draft_idx: int, host_ed, port_ed, user_ed, pass_ed) -> None:
+        try:
+            port = int(port_ed.text() or "1080")
+        except ValueError:
+            port = 0
+        error = browser_privacy.router().add_socks(host_ed.text(), port, user_ed.text(), pass_ed.text())
+        if error:
+            QMessageBox.information(self, "Proxy Node", error)
+            return
+        if 0 <= draft_idx < len(self._draft_nodes):
+            self._draft_nodes.pop(draft_idx)
+        router = browser_privacy.router()
+        router.mark_incognito_configured(True)
+        router.set_incognito_route("chain")
+        self.refresh(router.snapshot())
+
+    def _commit_device_draft(self, draft_idx: int, name_ed, kind_cb, host_ed, port_ed) -> None:
+        try:
+            port = int(port_ed.text() or "8443")
+        except ValueError:
+            port = 0
+        error = browser_privacy.router().add_dial_device(
+            name_ed.text(), kind_cb.currentData(), host_ed.text(), port
+        )
+        if error:
+            QMessageBox.information(self, "Device Node", error)
+            return
+        if 0 <= draft_idx < len(self._draft_nodes):
+            self._draft_nodes.pop(draft_idx)
+        router = browser_privacy.router()
+        router.mark_incognito_configured(True)
+        router.set_incognito_route("chain")
+        self.refresh(router.snapshot())
+
+    def _save_proxy_node(self, idx: int, host_ed, port_ed, user_ed, pass_ed) -> None:
+        try:
+            port = int(port_ed.text() or "1080")
+        except ValueError:
+            port = 0
+        error = browser_privacy.router().update_socks(idx, host_ed.text(), port, user_ed.text(), pass_ed.text())
+        if error:
+            QMessageBox.information(self, "Proxy Node", error)
+            return
+        self.refresh(browser_privacy.router().snapshot())
+
+    def _save_device_node(self, device_id: str, name_ed, kind_cb, host_ed, port_ed) -> None:
+        try:
+            port = int(port_ed.text() or "8443")
+        except ValueError:
+            port = 0
+        error = browser_privacy.router().update_dial_device(
+            device_id, name_ed.text(), kind_cb.currentData(), host_ed.text(), port
+        )
+        if error:
+            QMessageBox.information(self, "Device Node", error)
+            return
+        self.refresh(browser_privacy.router().snapshot())
+
+    def _move_hop_index(self, idx: int, delta: int) -> None:
+        browser_privacy.router().move_hop(idx, delta)
+        self.refresh(browser_privacy.router().snapshot())
+
+    def _remove_hop_index(self, idx: int) -> None:
+        snap = browser_privacy.router().snapshot()
+        hops = snap.get("hops") or []
+        if not (0 <= idx < len(hops)):
+            return
+        hop = hops[idx]
+        if hop.get("type") == "device":
+            browser_privacy.router().remove_device(str(hop.get("id") or ""))
+        else:
+            browser_privacy.router().remove_hop(idx)
+        self.refresh(browser_privacy.router().snapshot())
+
+    def _open_incognito_from_dialog(self) -> None:
+        browser_privacy.router().mark_incognito_configured(True)
+        self.browser.open_incognito()
+
+    def _install_tool(self, tool: str, label: str) -> None:
+        cmd = browser_privacy.install_command(tool)
+        if not cmd:
+            return
+        browser_privacy.router().mark_incognito_configured(True)
+        self._installing_tool = tool
+        app = getattr(self.browser, "app", None)
+        if app is not None and hasattr(app, "run_in_terminal") and app.run_in_terminal(
+            cmd, execute=True, new_tab=True
+        ):
+            self.install_note.setText(
+                f"Installing {label} in File Cleaner’s Terminal… Status updates automatically when done."
+            )
+            self.install_note.setVisible(True)
+            return
+        QMessageBox.information(self, f"Install {label}", f"Run this command in Terminal:\n\n{cmd}")
+
+    def _pick_simple_mode(self, mode: str) -> None:
+        if self._loading:
+            return
+        snap = browser_privacy.router().snapshot()
+        if mode in ("tor", "vpn+tor") and not snap.get("tor_installed"):
+            answer = QMessageBox.question(
+                self,
+                "Install Tor",
+                "Tor isn’t installed yet. Install Tor now in File Cleaner’s Terminal?",
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                self._install_tool("tor", "Tor")
+            self.refresh_live_status(browser_privacy.router().snapshot())
+            return
+        if mode in ("vpn", "vpn+tor") and not snap.get("wg_present"):
+            answer = QMessageBox.question(
+                self,
+                "Install VPN (WireGuard)",
+                "WireGuard VPN tools aren’t installed yet. Install them now in File Cleaner’s Terminal?",
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                self._install_tool("vpn", "VPN (WireGuard)")
+            self.refresh_live_status(browser_privacy.router().snapshot())
+            return
+        router = browser_privacy.router()
+        router.mark_incognito_configured(True)
+        router.set_incognito_route(mode)
+        if mode == "chain" and not self.advanced_scroll.isVisible():
+            self._toggle_advanced()
+        # Keep normal tabs Direct when Incognito is OFF; only update active incognito mode if Incognito is ON.
+        if snap.get("incognito_hold") and mode in ("tor", "vpn", "vpn+tor", "chain"):
+            router._incognito_mode = mode
+        self.refresh_live_status(router.snapshot())
+        self.browser._refresh_privacy_pill()
+
+    def refresh_live_status(self, snap: dict) -> None:
+        """Update live status, mode buttons, and installer badges without disrupting text inputs."""
+        self._loading = True
+        try:
+            incog_on = bool(snap.get("incognito_hold") or self.browser.is_incognito_active())
+            mode = snap.get("mode") or "direct"
+            exit_ip = snap.get("exit_ip") or ""
+            bridge_tag = " · Bridge" if snap.get("bridge_mode") in ("snowflake", "custom") else ""
+            if incog_on:
+                ip_part = f" · {exit_ip}" if exit_ip else " · connecting…"
+                self.status.setText(f"● Incognito tabs · {mode.upper()}{bridge_tag}{ip_part}  (normal tabs Direct)")
+            else:
+                self.status.setText("○ Ready · Per-tab Tor isolation · Normal tabs stay Direct")
+
+            self.toggle_incog_btn.setText("New Incognito Tab")
+
+            incog_route = snap.get("incognito_route") or "tor"
+            if incog_route == "auto":
+                incog_route = "tor"
+            for key, btn in self._mode_buttons.items():
+                btn.setChecked(incog_route == key)
+            self.tor_bar.setVisible(incog_route in ("tor", "vpn+tor"))
+            self.bridge_check.setChecked(snap.get("bridge_mode") == "snowflake")
+
+            if self._exit_pill is not None:
+                pill_val = exit_ip or ("Direct" if mode == "direct" else mode.upper())
+                self._exit_pill.setText(f"● Internet Exit  ·  {pill_val}")
+
+            brew_ok = bool(snap.get("brew_installed"))
+            tor_ok = bool(snap.get("tor_installed"))
+            vpn_ok = bool(snap.get("wg_present"))
+            bridges_ok = bool(snap.get("snowflake_installed"))
+            tb_ok = bool(snap.get("tor_browser_installed"))
+
+            self.tor_browser_btn.setText(
+                "Launch Official Tor Browser" if tb_ok else "Install Tor Browser (Max Anonymity)"
+            )
+
+            self.install_brew_btn.setVisible(not brew_ok)
+            self.install_tor_btn.setVisible(not tor_ok)
+            self.install_vpn_btn.setVisible(not vpn_ok)
+            self.install_bridges_btn.setVisible(not bridges_ok and tor_ok)
+            self.install_all_btn.setVisible(not tor_ok and not vpn_ok)
+
+            if self._installing_tool == "tor" and tor_ok:
+                self._installing_tool = ""
+                self.install_note.setText("Tor installed!")
+                self.install_note.setVisible(True)
+            elif self._installing_tool == "vpn" and vpn_ok:
+                self._installing_tool = ""
+                self.install_note.setText("VPN installed!")
+                self.install_note.setVisible(True)
+            elif self._installing_tool == "bridges" and bridges_ok:
+                self._installing_tool = ""
+                self.install_note.setText("Tor Bridges installed! Enable Hide Tor from ISP above.")
+                self.install_note.setVisible(True)
+            elif self._installing_tool == "tor-browser" and tb_ok:
+                self._installing_tool = ""
+                self.install_note.setText("Tor Browser installed! Click Launch Official Tor Browser.")
+                self.install_note.setVisible(True)
+            elif self._installing_tool == "homebrew" and brew_ok:
+                self._installing_tool = ""
+                self.install_note.setText("Homebrew installed!")
+                self.install_note.setVisible(True)
+            elif self._installing_tool == "all" and tor_ok and vpn_ok:
+                self._installing_tool = ""
+                self.install_note.setText("Tor & VPN installed!")
+                self.install_note.setVisible(True)
+
+            needs_install_card = (not brew_ok) or (not tor_ok) or (not vpn_ok) or (not bridges_ok and tor_ok) or self.install_note.isVisible()
+            self.install_frame.setVisible(needs_install_card)
+        finally:
+            self._loading = False
+
+    def refresh(self, snap: dict) -> None:
+        self.refresh_live_status(snap)
+        self._loading = True
+        try:
+            country = self.country.findData(snap.get("country") or "")
+            if country >= 0:
+                self.country.setCurrentIndex(country)
+            self.custom_bridges_edit.setPlainText(snap.get("custom_bridges") or "")
+            self._rebuild_node_chain(snap)
+            self.vpn_host.setText(snap.get("hub_host") or "")
+            self.vpn_port.setText(str(snap.get("hub_port") or 51820))
+            configs = browser_privacy.router().wg_configs()
+            self.configs.setPlainText(
+                "\n\n".join(
+                    part for part in (
+                        "MAC\n" + configs.get("mac", ""),
+                        "HUB — copy onto the virtual machine\n" + configs.get("hub", ""),
+                        "PHONE — import into the WireGuard app\n" + configs.get("phone", ""),
+                    ) if part.strip()
+                )
+            )
+        finally:
+            self._loading = False
+
+    def _country_changed(self) -> None:
+        if self._loading:
+            return
+        browser_privacy.router().set_country(self.country.currentData() or "")
+
+    def _new_circuit(self) -> None:
+        QMessageBox.information(self, "Tor", browser_privacy.router().new_circuit())
+
+    def _generate_wg(self) -> None:
+        try:
+            port = int(self.vpn_port.text() or "51820")
+        except ValueError:
+            port = 51820
+        router = browser_privacy.router()
+        router.set_hub(self.vpn_host.text(), port)
+        error = router.generate_wg()
+        if error:
+            QMessageBox.information(self, "VPN", error)
+            return
+        self.refresh(router.snapshot())
+
+    def _start_tunnel(self, all_apps: bool) -> None:
+        if all_apps:
+            answer = QMessageBox.question(
+                self,
+                "VPN",
+                "Send every Mac app through the VPN exit? DNS switches to 1.1.1.1 until you stop the tunnel.",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        message = browser_privacy.router().start_mac_tunnel(all_apps=all_apps)
+        QMessageBox.information(self, "VPN", message)
+        self.refresh(browser_privacy.router().snapshot())
+
+    def _stop_tunnel(self) -> None:
+        QMessageBox.information(self, "VPN", browser_privacy.router().stop_mac_tunnel())
+
+    def _fingerprint_toggled(self, checked: bool) -> None:
+        if self._loading:
+            return
+        browser_privacy.router().set_fingerprint_override(checked)
+        self.browser._refresh_privacy_pill()
+
+    def _fingerprint_auto(self) -> None:
+        browser_privacy.router().set_fingerprint_override(None)
+        self.refresh(browser_privacy.router().snapshot())
+        self.browser._refresh_privacy_pill()
+
+    def _check_exit(self) -> None:
+        QMessageBox.information(self, "Exit", browser_privacy.router().check_exit())
+        self.refresh(browser_privacy.router().snapshot())
 
 
 class ChromiumBrowserWidget(QWidget):
@@ -1244,6 +2490,11 @@ class ChromiumBrowserWidget(QWidget):
         self._pip_windows: dict[_BrowserTab, BrowserPiPWindow] = {}
         self._last_pip_window_state: dict | None = None
         self._favicon_network = QNetworkAccessManager(self)
+        privacy_port = browser_privacy.forwarder_port()
+        if privacy_port:
+            self._favicon_network.setProxy(
+                QNetworkProxy(QNetworkProxy.ProxyType.Socks5Proxy, "127.0.0.1", privacy_port)
+            )
         self.ai_control = BrowserControlManager(self)
         self.ai_control.stateChanged.connect(self._on_ai_control_state_changed)
         self._closed_urls: list[str] = []
@@ -1276,8 +2527,17 @@ class ChromiumBrowserWidget(QWidget):
                 self._profile.setNotificationPresenter(self._on_web_notification)
             self._profile.downloadRequested.connect(self._on_download_requested)
             self._media_probe_timer.start()
+            self._privacy_timer = QTimer(self)
+            self._privacy_timer.setInterval(1500)
+            self._privacy_timer.timeout.connect(self._refresh_privacy_pill)
+            self._privacy_timer.start()
+            self._incognito_profile = None
+            self._incognito_interceptor = None
+            self._privacy_dialog = None
+            self._incognito_wait = None
         else:
             self._profile = None
+            self._incognito_profile = None
 
         self._build_ui()
         self._bind_shortcuts()
@@ -1298,7 +2558,7 @@ class ChromiumBrowserWidget(QWidget):
         active_index = 0
         for tab in self._tabs:
             view = tab.view
-            if view is None:
+            if view is None or getattr(tab, "incognito", False):
                 continue
             if tab is active_tab:
                 active_index = len(tabs)
@@ -1329,6 +2589,8 @@ class ChromiumBrowserWidget(QWidget):
                 tab_record["pip_bar_index"] = tab._pip_bar_index
                 tab_record["pip_window"] = pip_win.window_state()
             tabs.append(tab_record)
+        if not tabs and any(getattr(tab, "incognito", False) for tab in self._tabs):
+            return
         state = {
             "version": 1,
             "tabs": tabs,
@@ -1677,6 +2939,14 @@ class ChromiumBrowserWidget(QWidget):
         self.picker_btn.setCheckable(True)
         self.picker_btn.setEnabled(False)
         nav_row.addWidget(self.picker_btn)
+
+        self.incognito_btn = self._make_icon_btn(
+            "", "Toggle Incognito Mode", self.toggle_incognito, width=28
+        )
+        self.incognito_btn.setCheckable(True)
+        self.incognito_btn.setIconSize(QSize(15, 15))
+        self.incognito_btn.setAccessibleName("Toggle Incognito Mode")
+        nav_row.addWidget(self.incognito_btn)
 
         self.menu_btn = self._make_icon_btn("⋮", "Browser menu & DevTools", self._show_browser_menu, width=26)
         nav_row.addWidget(self.menu_btn)
@@ -2092,6 +3362,9 @@ class ChromiumBrowserWidget(QWidget):
         for btn in (self.perm_allow_btn, self.oauth_sync_btn):
             btn.refresh_icon(c["selected_text"])
         self._update_tab_scroll_buttons()
+        self._refresh_privacy_pill()
+        if getattr(self, "_privacy_dialog", None) is not None:
+            self._privacy_dialog.apply_theme()
         self._schedule_tab_bar_sync()
         bg_color = QColor(c["window"])
         for tab in self._tabs:
@@ -2136,19 +3409,28 @@ class ChromiumBrowserWidget(QWidget):
         switch: bool = True,
         load_newtab_page: bool = True,
         is_file_preview: bool = False,
+        incognito: bool = False,
     ) -> _BrowserTab | None:
         if self._profile is None:
             return None
+        profile = self._profile
+        if incognito:
+            profile = self._create_incognito_profile()
+            if profile is None:
+                return None
 
         tab_id = f"tab-{self._next_tab_seq}"
         self._next_tab_seq += 1
         tab = _BrowserTab(
-            self._profile,
+            profile,
             self,
             tab_id=tab_id,
             is_file_preview=is_file_preview,
+            incognito=incognito,
             parent=self.tab_stack,
         )
+        if incognito:
+            tab._owned_incognito_profile = profile
         tab.set_background_color(QColor(self.app.colors["window"]))
 
         view = tab.view
@@ -2170,8 +3452,12 @@ class ChromiumBrowserWidget(QWidget):
         self._tabs.append(tab)
         self._bar_tabs.append(tab)
         self.tab_stack.addWidget(tab)
-        default_icon = make_ui_icon("browser", self.app.colors["muted"], 14)
-        idx = self.tab_bar.addTab(default_icon, "New Tab")
+        default_icon = make_ui_icon(
+            "incognito" if incognito else "browser",
+            self.app.colors["accent"] if incognito else self.app.colors["muted"],
+            14,
+        )
+        idx = self.tab_bar.addTab(default_icon, "Incognito" if incognito else "New Tab")
 
         if url is not None:
             qurl = url if isinstance(url, QUrl) else normalize_address(str(url))
@@ -2230,6 +3516,10 @@ class ChromiumBrowserWidget(QWidget):
 
     def _load_newtab_into(self, tab: _BrowserTab) -> None:
         tab.is_newtab = True
+        if getattr(tab, "incognito", False):
+            tab.view.setHtml(self._incognito_start_html(), QUrl(_NEWTAB_URL))
+            self._refresh_tab_label(tab, override_title="Incognito")
+            return
         markup = _build_newtab_html(
             self.app.colors,
             bool(getattr(self.app, "dark_mode", True)),
@@ -2258,7 +3548,8 @@ class ChromiumBrowserWidget(QWidget):
         if self._element_picker is not None and self._element_picker.view is tab.view:
             self._cancel_element_picker()
         url_str = tab.view.url().toString() if tab.view is not None else ""
-        if url_str and not tab.is_newtab and url_str != _NEWTAB_URL:
+        was_incognito = bool(getattr(tab, "incognito", False))
+        if url_str and not tab.is_newtab and url_str != _NEWTAB_URL and not was_incognito:
             self._closed_urls.append(url_str)
             if len(self._closed_urls) > 30:
                 self._closed_urls.pop(0)
@@ -2272,14 +3563,21 @@ class ChromiumBrowserWidget(QWidget):
         tab.destroy_web_objects()
         tab.deleteLater()
 
+        replacing = bool(getattr(self, "_replacing_incognito", False))
         if not self._bar_tabs:
-            if callable(self._on_last_tab_closed):
+            if not replacing and callable(self._on_last_tab_closed):
                 self._on_last_tab_closed()
         else:
             cur = self.current_tab()
             if cur is not None:
                 self.tab_stack.setCurrentWidget(cur)
                 self._sync_toolbar_to_tab(cur)
+        if was_incognito and not replacing and not any(getattr(item, "incognito", False) for item in self._tabs):
+            try:
+                browser_privacy.router().restore_route()
+            except Exception:
+                pass
+            self._refresh_privacy_pill()
         self._notify_mcp_ui_state()
 
     def close_current_tab(self) -> None:
@@ -2308,6 +3606,7 @@ class ChromiumBrowserWidget(QWidget):
             self._cancel_element_picker()
         self.tab_stack.setCurrentWidget(tab)
         self._sync_toolbar_to_tab(tab)
+        self._refresh_privacy_pill()
         self.hover_pill.hide()
         if hasattr(self, "ai_control"):
             self.ai_control._sync_overlays()
@@ -2441,13 +3740,15 @@ class ChromiumBrowserWidget(QWidget):
         if override_title is not None:
             title = override_title
         elif tab.is_newtab:
-            title = "New Tab"
+            title = "Incognito" if getattr(tab, "incognito", False) else "New Tab"
         else:
             raw = tab.view.title().strip()
             if not raw:
                 url = tab.view.url()
                 raw = Path(url.toLocalFile()).name if url.isLocalFile() else (url.host() or url.toString() or "Loading…")
             title = raw
+        if getattr(tab, "incognito", False) and not tab.is_newtab:
+            title = f"Incognito · {title}"
         bar_idx = self.bar_index_of(tab)
         if bar_idx >= 0:
             page = tab.view.page()
@@ -2477,16 +3778,48 @@ class ChromiumBrowserWidget(QWidget):
     def navigate_to(self, raw_address: str, *, new_tab: bool = False) -> None:
         if self._profile is None:
             return
-        qurl = normalize_address(raw_address)
-        if new_tab or self.current_tab() is None:
+        cur = self.current_tab()
+        is_incog = bool(not new_tab and cur is not None and getattr(cur, "incognito", False))
+        scope = getattr(self, "_incognito_search_scope", "all")
+        if is_incog and scope == "all":
+            # Check if raw_address is a search query (not a direct URL / .onion / file)
+            direct_check = normalize_address(raw_address, incognito=False)
+            if direct_check is not None and direct_check.toString().startswith("https://www.google.com/search?q="):
+                self._run_incognito_search(cur, raw_address.strip(), "all")
+                return
+        qurl = normalize_address(raw_address, incognito=is_incog, incognito_scope=scope)
+        if new_tab or cur is None:
             self.new_tab(qurl, switch=True, load_newtab_page=(qurl is None))
             return
-        tab = self.current_tab()
+        tab = cur
         if qurl is None:
             self._load_newtab_into(tab)
             return
         tab.is_newtab = False
         tab.view.setUrl(qurl)
+        tab.view.setFocus()
+
+    def _run_incognito_search(self, tab: "_BrowserTab", query: str, scope: str) -> None:
+        text = (query or "").strip()
+        if not text:
+            return
+        # If user entered a direct URL / .onion / IP, open it directly
+        direct_check = normalize_address(text, incognito=False)
+        if direct_check is not None and not direct_check.toString().startswith("https://www.google.com/search?q="):
+            tab.is_newtab = False
+            tab.view.setUrl(direct_check)
+            tab.view.setFocus()
+            return
+        if scope == "all":
+            # Search across Private Web (DDG), Tor hidden services (Ahmia .onion), and Archive simultaneously
+            tab.is_newtab = False
+            tab.view.setUrl(_incognito_search_url(text, "web"))
+            tab.view.setFocus()
+            self.new_tab(_incognito_search_url(text, "onion"), switch=False, incognito=True)
+            self.new_tab(_incognito_search_url(text, "archive"), switch=False, incognito=True)
+            return
+        tab.is_newtab = False
+        tab.view.setUrl(_incognito_search_url(text, scope))
         tab.view.setFocus()
 
     def open_file(self, path: Path, *, reuse_preview_tab: bool = True) -> None:
@@ -2661,7 +3994,7 @@ class ChromiumBrowserWidget(QWidget):
             self._set_tab_icon(tab, QIcon())
         if url_str and url_str != _NEWTAB_URL:
             tab.is_newtab = False
-            if tab.restore_url is None:
+            if tab.restore_url is None and not getattr(tab, "incognito", False):
                 self._record_history_url(url_str)
         if tab is self.current_tab():
             self._sync_toolbar_to_tab(tab)
@@ -2808,6 +4141,11 @@ class ChromiumBrowserWidget(QWidget):
         else:
             self.progress_bar.hide()
 
+        self.url_input.setPlaceholderText(
+            "Incognito search (Web, .onion, archives) or enter URL / .onion…"
+            if getattr(tab, "incognito", False)
+            else "Search Google, enter URL, or drop an HTML or image file…"
+        )
         url = tab.view.url()
         url_str = "" if tab.is_newtab else url.toString()
         completer_popup_open = (
@@ -3061,6 +4399,8 @@ class ChromiumBrowserWidget(QWidget):
         tab = self.current_tab()
 
         menu.addAction("New Tab\t⌘T", lambda: self.new_tab(switch=True))
+        menu.addAction("New Incognito Tab", self.open_incognito)
+        menu.addAction("Configure Incognito Mode…", self._open_privacy_panel)
         if self._closed_urls:
             menu.addAction("Reopen Closed Tab\t⇧⌘T", self.reopen_closed_tab)
         menu.addAction("Open Local HTML File…\t⌘O", self.pick_local_html_file)
@@ -3895,6 +5235,19 @@ class ChromiumBrowserWidget(QWidget):
     def _on_download_requested(self, download) -> None:
         suggested = download.downloadFileName() or "download"
         page = download.page()
+        tab_of_page = getattr(page, "_tab", None)
+        if tab_of_page is not None and getattr(tab_of_page, "incognito", False):
+            answer = QMessageBox.warning(
+                self,
+                "Incognito Download Warning",
+                f"Download “{suggested}” from an Incognito tab?\n\n"
+                "Opening downloaded files (such as PDFs or documents) outside File Cleaner can bypass Tor and reveal your real IP.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                download.cancel()
+                return
         whatsapp_blob = download.url().toString().startswith("blob:https://web.whatsapp.com/")
         whatsapp = whatsapp_blob or bool(page and self._normalized_origin(page.url().toString()) == "https://web.whatsapp.com")
         if (
@@ -4397,6 +5750,333 @@ class ChromiumBrowserWidget(QWidget):
     # Lifecycle / Cleanup
     # ------------------------------------------------------------------
 
+    def is_incognito_active(self) -> bool:
+        return any(getattr(tab, "incognito", False) for tab in self._tabs)
+
+    def current_tab_is_incognito(self) -> bool:
+        tab = self.current_tab()
+        return bool(tab is not None and getattr(tab, "incognito", False))
+
+    def toggle_incognito(self) -> None:
+        tab = self.current_tab()
+        if tab is not None and getattr(tab, "incognito", False):
+            # Per-tab toggle OFF: close this Incognito tab (normal tabs & other tabs stay untouched)
+            self._replacing_incognito = True
+            try:
+                self.close_tab_widget(tab)
+                if not self._bar_tabs and self._profile is not None:
+                    self.new_tab(switch=True)
+                if not any(getattr(item, "incognito", False) for item in self._tabs):
+                    if self._incognito_profile is not None:
+                        self._incognito_profile.deleteLater()
+                        self._incognito_profile = None
+                        self._incognito_interceptor = None
+                    try:
+                        browser_privacy.router().restore_route()
+                    except Exception:
+                        pass
+            finally:
+                self._replacing_incognito = False
+            self._refresh_privacy_pill()
+            return
+        try:
+            snap = browser_privacy.router().snapshot()
+        except Exception:
+            snap = {}
+        if not snap.get("incognito_configured"):
+            self._refresh_privacy_pill()
+            self._open_privacy_panel()
+            return
+        self.open_incognito()
+
+    def close_incognito(self) -> None:
+        self._replacing_incognito = True
+        try:
+            for tab in list(self._tabs):
+                if getattr(tab, "incognito", False):
+                    self.close_tab_widget(tab)
+            if self._incognito_profile is not None:
+                self._incognito_profile.deleteLater()
+                self._incognito_profile = None
+                self._incognito_interceptor = None
+            try:
+                browser_privacy.router().restore_route()
+            except Exception:
+                pass
+            if not self._bar_tabs and self._profile is not None:
+                self.new_tab(switch=True)
+        finally:
+            self._replacing_incognito = False
+        self._refresh_privacy_pill()
+
+    def _refresh_privacy_pill(self) -> None:
+        if not hasattr(self, "incognito_btn"):
+            return
+        try:
+            snap = browser_privacy.router().snapshot()
+        except Exception:
+            return
+        tab_incog = self.current_tab_is_incognito()
+        c = getattr(self.app, "colors", None) or {}
+        icon_color = c.get("accent", "#0A84FF") if tab_incog else c.get("text", "#E5E5EA")
+        with QSignalBlocker(self.incognito_btn):
+            self.incognito_btn.setChecked(tab_incog)
+            self.incognito_btn.setIcon(make_ui_icon("incognito", icon_color, 15))
+        status_line = snap.get("status_line") or ""
+        if tab_incog:
+            tip = f"Incognito Tab ({status_line}) — click to close this Incognito tab" if status_line else "Incognito Tab — click to close"
+        elif not snap.get("incognito_configured"):
+            tip = "Incognito Tab — click to configure"
+        else:
+            tip = "Normal Tab (Direct) — click to open an Incognito tab"
+        self.incognito_btn.setToolTip(tip)
+        try:
+            if self._profile is not None:
+                _install_fingerprint_script(self._profile, fingerprint=bool(snap.get("fingerprint_effective")))
+        except Exception:
+            pass
+        if snap.get("incognito_hold") and snap.get("same_network") and not getattr(self, "_warned_same_exit", False):
+            self._warned_same_exit = True
+            QMessageBox.information(
+                self,
+                "Incognito",
+                "This exit is still this Mac’s address. Close Incognito or pick another route.",
+            )
+        if not snap.get("incognito_hold"):
+            self._warned_same_exit = False
+        dialog = getattr(self, "_privacy_dialog", None)
+        if dialog is not None and dialog.isVisible():
+            dialog.refresh_live_status(snap)
+
+    def _open_privacy_panel(self) -> None:
+        if self._privacy_dialog is None:
+            self._privacy_dialog = _PrivacyDialog(self)
+        self._privacy_dialog.refresh(browser_privacy.router().snapshot())
+        self._privacy_dialog.show()
+        self._privacy_dialog.raise_()
+        self._privacy_dialog.activateWindow()
+
+    def _create_incognito_profile(self):
+        """Create a dedicated off-the-record profile per Incognito tab for full cookie + Tor circuit isolation."""
+        profile = QWebEngineProfile(self)
+        _configure_chromium_profile(profile)
+        try:
+            profile.setHttpUserAgent(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+            )
+            profile.setHttpAcceptLanguage("en-US,en;q=0.9")
+        except Exception:
+            pass
+        _tighten_incognito_settings(profile.settings())
+        _install_fingerprint_script(profile, fingerprint=True)
+        if _IncognitoInterceptor is not None:
+            interceptor = _IncognitoInterceptor(profile)
+            try:
+                profile.setUrlRequestInterceptor(interceptor)
+            except Exception:
+                pass
+        if hasattr(profile, "downloadRequested"):
+            profile.downloadRequested.connect(self._on_download_requested)
+        return profile
+
+    def _ensure_incognito_profile(self):
+        return self._create_incognito_profile()
+
+    def _incognito_start_html(self) -> str:
+        try:
+            snap = browser_privacy.router().snapshot()
+            line = snap.get("status_line") or ""
+        except Exception:
+            line = ""
+        c = getattr(self.app, "colors", None) or {
+            "window": "#1C1F26",
+            "surface": "#252A36",
+            "line": "#353C4B",
+            "text": "#E6EAF2",
+            "muted": "#98A2B3",
+            "accent": "#4A86F7",
+            "accent_hover": "#5B94FF",
+            "selected_text": "#FFFFFF",
+            "button_bg": "#2B3140",
+        }
+        safe = html_lib.escape(line)
+        active_scope = getattr(self, "_incognito_search_scope", "all")
+        scopes = (
+            ("all", "All (Web + .onion + Archive)"),
+            ("onion", "Tor (.onion)"),
+            ("web", "Private Web"),
+            ("independent", "Brave Index"),
+            ("archive", "Archive / De-indexed"),
+        )
+        pills_html = "".join(
+            f'<button type="button" class="pill{" active" if key == active_scope else ""}" data-scope="{key}">{label}</button>'
+            for key, label in scopes
+        )
+        return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Incognito</title>
+<style>
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+  font: 14px -apple-system, BlinkMacSystemFont, sans-serif;
+  background: {c["window"]}; color: {c["text"]};
+}}
+main {{ width: 100%; max-width: 640px; padding: 32px 24px; text-align: center; }}
+h1 {{ font-size: 24px; font-weight: 700; margin: 0 0 8px; }}
+.status {{
+  display: inline-block; padding: 5px 12px; border-radius: 999px;
+  background: {c["surface"]}; border: 1px solid {c["line"]};
+  color: {c["muted"]}; font-size: 12px; margin-bottom: 22px;
+}}
+form {{
+  display: flex; gap: 8px; background: {c["surface"]};
+  border: 1px solid {c["line"]}; border-radius: 12px; padding: 6px;
+}}
+form:focus-within {{ border-color: {c["accent"]}; }}
+input {{
+  flex: 1; background: transparent; border: none; outline: none;
+  color: {c["text"]}; font-size: 14px; padding: 8px 10px;
+}}
+input::placeholder {{ color: {c["muted"]}; }}
+button.go {{
+  background: {c["accent"]}; color: {c["selected_text"]}; border: none;
+  border-radius: 8px; padding: 8px 18px; font-size: 13px; font-weight: 600; cursor: pointer;
+}}
+button.go:hover {{ background: {c["accent_hover"]}; }}
+.pills {{
+  display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 14px;
+}}
+.pill {{
+  background: {c["button_bg"]}; color: {c["text"]}; border: 1px solid {c["line"]};
+  border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 500; cursor: pointer;
+}}
+.pill.active {{
+  background: {c["accent"]}; color: {c["selected_text"]}; border-color: {c["accent"]};
+}}
+.note {{
+  margin-top: 20px; font-size: 12px; line-height: 1.5; color: {c["muted"]};
+}}
+</style></head><body><main>
+<h1>Incognito Search</h1>
+<div class="status">{safe or "Private tab · Tor / VPN isolated from normal tabs"}</div>
+<form id="f">
+  <input id="q" type="text" autofocus placeholder="Search Web, .onion hidden services, archives, or enter any URL / .onion…" />
+  <button class="go" type="submit">Search</button>
+</form>
+<div class="pills" id="pills">{pills_html}</div>
+<p class="note">
+  Isolated to this tab — your normal tabs stay Direct. Supports direct <code>.onion</code> addresses,
+  Tor hidden-service search (Ahmia), private web (DuckDuckGo), independent index (Brave), and Wayback archives.
+  Note: pages that aren’t publicly indexed anywhere can still be opened directly if you have their URL or <code>.onion</code> address.
+</p>
+<script>
+let scope = {json.dumps(active_scope)};
+document.querySelectorAll('.pill').forEach(btn => {{
+  btn.addEventListener('click', () => {{
+    scope = btn.dataset.scope;
+    document.querySelectorAll('.pill').forEach(b => b.classList.toggle('active', b === btn));
+    document.getElementById('q').focus();
+  }});
+}});
+document.getElementById('f').addEventListener('submit', e => {{
+  e.preventDefault();
+  const val = document.getElementById('q').value.trim();
+  if (!val) return;
+  window.location.href = 'fc-incognito://search?scope=' + encodeURIComponent(scope) + '&q=' + encodeURIComponent(val);
+}});
+</script>
+</main></body></html>"""
+
+    def open_incognito(self) -> None:
+        if getattr(self, "_incognito_opening", False):
+            return
+        self._incognito_opening = True
+        if hasattr(self, "incognito_btn"):
+            self.incognito_btn.setEnabled(False)
+        holder: dict = {"done": False, "error": ""}
+
+        def work() -> None:
+            try:
+                holder["error"] = browser_privacy.router().prepare_incognito()
+            except Exception as exc:
+                holder["error"] = str(exc)
+            holder["done"] = True
+
+        import threading
+        threading.Thread(target=work, name="fc-incognito", daemon=True).start()
+        self._incognito_wait = QTimer(self)
+        self._incognito_wait.timeout.connect(lambda h=holder: self._finish_incognito_open(h))
+        self._incognito_wait.start(200)
+
+    def _finish_incognito_open(self, holder: dict) -> None:
+        if not holder.get("done"):
+            return
+        if self._incognito_wait is not None:
+            self._incognito_wait.stop()
+        self._incognito_opening = False
+        if hasattr(self, "incognito_btn"):
+            self.incognito_btn.setEnabled(True)
+        error = holder.get("error") or ""
+        if error:
+            snap = browser_privacy.router().snapshot()
+            if not snap.get("tor_installed"):
+                box = QMessageBox(self)
+                box.setWindowTitle("Incognito Setup")
+                box.setText("Incognito needs Tor or a VPN to hide your IP.")
+                box.setInformativeText(
+                    "Click a button below to install it automatically in File Cleaner’s Terminal."
+                )
+                install_tor_btn = box.addButton("Install Tor", QMessageBox.ButtonRole.AcceptRole)
+                install_vpn_btn = box.addButton("Install VPN", QMessageBox.ButtonRole.ActionRole)
+                setup_btn = box.addButton("Privacy Settings", QMessageBox.ButtonRole.ActionRole)
+                box.addButton(QMessageBox.StandardButton.Cancel)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is install_tor_btn:
+                    self._open_privacy_panel()
+                    if self._privacy_dialog is not None:
+                        self._privacy_dialog._install_tool("tor", "Tor")
+                elif clicked is install_vpn_btn:
+                    self._open_privacy_panel()
+                    if self._privacy_dialog is not None:
+                        self._privacy_dialog._install_tool("vpn", "VPN (WireGuard)")
+                elif clicked is setup_btn:
+                    self._open_privacy_panel()
+            else:
+                QMessageBox.information(self, "Incognito", error)
+                self._open_privacy_panel()
+            self._refresh_privacy_pill()
+            return
+        self.new_tab(switch=True, load_newtab_page=True, incognito=True)
+        self._refresh_privacy_pill()
+
+        def check() -> None:
+            try:
+                browser_privacy.router().check_exit()
+            except Exception:
+                pass
+
+        import threading
+        threading.Thread(target=check, name="fc-exit-check", daemon=True).start()
+
+    def new_identity(self) -> None:
+        self._replacing_incognito = True
+        try:
+            for tab in list(self._tabs):
+                if getattr(tab, "incognito", False):
+                    self.close_tab_widget(tab)
+            if self._incognito_profile is not None:
+                self._incognito_profile.deleteLater()
+                self._incognito_profile = None
+                self._incognito_interceptor = None
+            try:
+                browser_privacy.router().new_circuit()
+            except Exception:
+                pass
+        finally:
+            self._replacing_incognito = False
+        self.open_incognito()
+
     def pause_media(self, *, include_pip: bool = False) -> None:
         """Pause active HTML5 video/audio on non-PiP tabs (or all tabs if include_pip=True)."""
         for tab in self._tabs:
@@ -4408,6 +6088,10 @@ class ChromiumBrowserWidget(QWidget):
         """Tear down all PiP windows and WebEngine pages before QWebEngineProfile destruction."""
         pointer_lock_controller().unlock()
         self._media_probe_timer.stop()
+        if getattr(self, "_privacy_timer", None) is not None:
+            self._privacy_timer.stop()
+        if getattr(self, "_incognito_wait", None) is not None:
+            self._incognito_wait.stop()
         self._cancel_element_picker()
         if hasattr(self, "ai_control") and self.ai_control is not None:
             self.ai_control.cleanup()
@@ -4430,6 +6114,13 @@ class ChromiumBrowserWidget(QWidget):
         if self._profile is not None:
             self._profile.deleteLater()
             self._profile = None
+        if getattr(self, "_incognito_profile", None) is not None:
+            self._incognito_profile.deleteLater()
+            self._incognito_profile = None
+        try:
+            browser_privacy.shutdown_privacy()
+        except Exception:
+            pass
 
 
 class LocalHtmlPreviewWidget(QWidget):
@@ -4503,6 +6194,10 @@ class LocalHtmlPreviewWidget(QWidget):
             if page is not None:
                 page.deleteLater()
             self.view = None
+        owned = getattr(self, "_owned_incognito_profile", None)
+        if owned is not None:
+            self._owned_incognito_profile = None
+            QTimer.singleShot(0, owned.deleteLater)
         if self._profile is not None:
             self._profile.deleteLater()
             self._profile = None

@@ -43,7 +43,8 @@ fi
 printf 'Signing and installing File Cleaner into /Applications...\n'
 /bin/bash "$SIGN_SCRIPT" --install "$SRC_APP"
 
-# Launch the updated app
+# Launch the updated app with a clean Chromium environment
+unset QTWEBENGINE_CHROMIUM_FLAGS QTWEBENGINE_REMOTE_DEBUGGING
 printf 'Opening %s...\n' "$DEST_APP"
 /usr/bin/open "$DEST_APP"
 printf 'Done!\n'

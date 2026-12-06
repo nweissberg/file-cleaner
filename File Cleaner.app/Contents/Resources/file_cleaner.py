@@ -89,6 +89,7 @@ from ai_chat import AIChatPanel, AgentProfileDialog
 from archive_preview import ARCHIVE_SUFFIXES, extract_archive
 from cache_cleaner import CacheCleanerDialog
 from duplicates import DuplicatesDialog
+from large_files import LargeFilesDialog
 from file_tabs import FileBrowserTab, FileTabStrip, FileTabVisual
 from floating_pip import FloatingFileTabView, FloatingPiPWindow
 from folder_access import FolderAccess
@@ -2282,6 +2283,7 @@ class FileCleaner(QMainWindow):
         self.duplicate_dialogs = []
         self._dup_dirs_by_root: dict[Path, set[Path]] = {}
         self.cache_cleaner_dialog = None
+        self.large_files_dialog = None
         self.pending_select_name = None
         pins = sidebar_data.get("pins")
         self.pins = []
@@ -2824,6 +2826,8 @@ class FileCleaner(QMainWindow):
             dlg.apply_theme()
         if self.cache_cleaner_dialog is not None:
             self.cache_cleaner_dialog.apply_theme()
+        if self.large_files_dialog is not None:
+            self.large_files_dialog.apply_theme()
 
     def _refresh_button_icons(self):
         c = self.colors
@@ -6677,6 +6681,9 @@ class FileCleaner(QMainWindow):
                 return
         dlg = DuplicatesDialog(target, self)
         self.duplicate_dialogs.append(dlg)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def record_duplicate_scan(self, folder_path, groups) -> None:
         root = Path(os.path.abspath(folder_path))
@@ -6709,9 +6716,6 @@ class FileCleaner(QMainWindow):
                 continue
             return folder not in dup_dirs
         return False
-        dlg.show()
-        dlg.raise_()
-        dlg.activateWindow()
 
     def _unregister_duplicates_dialog(self, dlg):
         if dlg in self.duplicate_dialogs:
@@ -6732,6 +6736,22 @@ class FileCleaner(QMainWindow):
     def _unregister_cache_cleaner_dialog(self, dlg):
         if self.cache_cleaner_dialog is dlg:
             self.cache_cleaner_dialog = None
+
+    def open_large_files(self):
+        if self.large_files_dialog is not None:
+            self.large_files_dialog.show()
+            self.large_files_dialog.raise_()
+            self.large_files_dialog.activateWindow()
+            return
+        dlg = LargeFilesDialog(self)
+        self.large_files_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _unregister_large_files_dialog(self, dlg):
+        if self.large_files_dialog is dlg:
+            self.large_files_dialog = None
 
     def preview_external_file(self, file_path: Path):
         if self.preview_panel is None:
@@ -8292,6 +8312,8 @@ fi
             dlg.close()
         if self.cache_cleaner_dialog is not None:
             self.cache_cleaner_dialog.close()
+        if self.large_files_dialog is not None:
+            self.large_files_dialog.close()
         if getattr(self, "mcp_bridge", None) is not None:
             self.mcp_bridge.stop()
         if self._preview_pip_window is not None:

@@ -1476,7 +1476,14 @@ class _TerminalSession(QWidget):
             shell = "/bin/zsh" if os.path.isfile("/bin/zsh") else "/bin/bash"
 
         env = os.environ.copy()
-        for key in ("PYTHONHOME", "PYTHONPATH", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"):
+        for key in (
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONEXECUTABLE",
+            "__PYVENV_LAUNCHER__",
+            "QTWEBENGINE_CHROMIUM_FLAGS",
+            "QTWEBENGINE_REMOTE_DEBUGGING",
+        ):
             env.pop(key, None)
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
@@ -1520,7 +1527,14 @@ class _TerminalSession(QWidget):
 
         start_dir = str(self.cwd) if self.cwd.is_dir() else str(Path.home())
         env = os.environ.copy()
-        for key in ("PYTHONHOME", "PYTHONPATH", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"):
+        for key in (
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONEXECUTABLE",
+            "__PYVENV_LAUNCHER__",
+            "QTWEBENGINE_CHROMIUM_FLAGS",
+            "QTWEBENGINE_REMOTE_DEBUGGING",
+        ):
             env.pop(key, None)
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
