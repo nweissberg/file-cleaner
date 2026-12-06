@@ -602,13 +602,17 @@ class FloatingPiPWindow(QFrame):
         if state.get("maximized") is True and not self._mini_mode:
             rx, ry, rw, rh = state.get("restore_x"), state.get("restore_y"), state.get("restore_w"), state.get("restore_h")
             if all(type(v) is int for v in (rx, ry, rw, rh)):
-                self._restore_geom = QRect(rx, ry, rw, rh)
+                saved_restore = QRect(rx, ry, rw, rh)
             else:
-                self._restore_geom = QRect(x, y, exp_w, exp_h)
+                saved_restore = QRect(x, y, exp_w, exp_h)
             self._maximized = False
             self.toggle_maximize(animate=False)
+            self._restore_geom = saved_restore
         else:
+            self._maximized = False
+            self._restore_geom = None
             self._update_maximize_btn()
+            self._update_corner_mask()
         return True
 
     def apply_theme(self) -> None:
@@ -756,6 +760,17 @@ class FloatingPiPWindow(QFrame):
         self._geom_anim = None
         if anim is not None:
             anim.stop()
+
+    def finish_geometry_anim(self) -> None:
+        """Complete any in-flight geometry animation immediately so state snapshots are exact."""
+        anim = self._geom_anim
+        if anim is None:
+            return
+        end_val = anim.endValue()
+        self._stop_geometry_anim()
+        if isinstance(end_val, QRect) and end_val.isValid():
+            self.setGeometry(end_val)
+            self._notify_state_changed()
 
     def _animate_geometry(
         self,
@@ -944,16 +959,20 @@ class FloatingPiPWindow(QFrame):
             self._macos_floating_applied = True
 
     def hideEvent(self, event) -> None:
+        self.finish_geometry_anim()
         self._reset_header_drag()
         self._hide_snap_preview()
         super().hideEvent(event)
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
+    def _update_corner_mask(self) -> None:
         outline = QPainterPath()
         radius = 0 if self._maximized else _CORNER_RADIUS
         outline.addRoundedRect(QRectF(self.rect()), radius, radius)
         self.setMask(QRegion(outline.toFillPolygon().toPolygon()))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_corner_mask()
 
     def _screen_rect_for(self, point: QPoint | None = None) -> QRect:
         screen = None
@@ -1108,6 +1127,16 @@ class FloatingPiPWindow(QFrame):
     ) -> QPoint:
         off = offset if offset is not None else self.anchor_offset_for_drag()
         old_width = self.width()
+        if self._maximized:
+            self._maximized = False
+            restore = self._restore_geom
+            self._restore_geom = None
+            if restore is not None and restore.isValid():
+                self.resize(max(self._min_w, restore.width()), max(self._min_h, restore.height()))
+            else:
+                self.resize(self._default_w, self._default_h)
+            self._update_maximize_btn()
+            self._update_corner_mask()
         self._restore_floating_size()
         if self.width() != old_width and old_width > 0:
             off = QPoint(round(off.x() * self.width() / old_width), off.y())
@@ -1131,6 +1160,11 @@ class FloatingPiPWindow(QFrame):
         plan = self._snap_plan_at(global_pos) if global_pos is not None else {}
         if plan:
             for win, rect in plan.items():
+                if win._maximized:
+                    win._maximized = False
+                    win._restore_geom = None
+                    win._update_maximize_btn()
+                    win._update_corner_mask()
                 if win._unsnapped_size is None and not win._mini_mode:
                     win._unsnapped_size = win.size()
                 win.setGeometry(rect)

@@ -8,7 +8,9 @@ screen even when leaving File Cleaner.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QPoint, QTimer
+import time
+
+from PySide6.QtCore import QEvent, QPoint, QSize, QTimer
 from PySide6.QtWidgets import QHBoxLayout, QWidget
 
 from floating_pip import FloatingPiPWindow
@@ -130,23 +132,72 @@ _CLEAR_SPOTLIGHT_JS = _VIDEO_SPOTLIGHT_JS.replace("__ENABLED__", "false")
 
 _TOGGLE_PLAY_JS = r"""
 (() => {
-  const media = Array.from(document.querySelectorAll("video, audio"));
+  const seen = new Set();
+  const media = [];
+  const addMedia = (el) => {
+    if (!el || seen.has(el)) return;
+    seen.add(el);
+    media.push(el);
+  };
+  const collectMedia = (root) => {
+    if (!root || typeof root.querySelectorAll !== "function") return;
+    try {
+      root.querySelectorAll("video, audio").forEach(addMedia);
+      root.querySelectorAll("iframe").forEach(frame => {
+        try {
+          if (frame.contentDocument) collectMedia(frame.contentDocument);
+        } catch (e) {}
+      });
+      root.querySelectorAll("*").forEach(el => {
+        if (el.shadowRoot) collectMedia(el.shadowRoot);
+      });
+    } catch (e) {}
+  };
+  collectMedia(document);
+  if (typeof window.__fcGetTrackedMedia === "function") {
+    try {
+      window.__fcGetTrackedMedia().forEach(addMedia);
+    } catch (e) {}
+  }
   const playing = media.filter(el => !el.paused && !el.ended);
   if (playing.length > 0) {
+    window.__fcLastPausedMedia = playing.slice();
     playing.forEach(el => { try { el.pause(); } catch (e) {} });
     return "paused";
   }
-  const candidate = media.find(el => el.readyState >= 1 || el.currentSrc) || media[0];
+  const prev = Array.isArray(window.__fcLastPausedMedia)
+    ? window.__fcLastPausedMedia.filter(el => el && (el.readyState >= 1 || el.currentSrc || el.src))
+    : [];
+  if (prev.length > 0) {
+    let started = false;
+    prev.forEach(el => {
+      try {
+        const p = el.play();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+        started = true;
+      } catch (e) {}
+    });
+    if (started) return "playing";
+  }
+  const candidate =
+    media.find(el => (el.readyState >= 2 || el.currentTime > 0) && (el.currentSrc || el.src)) ||
+    media.find(el => el.readyState >= 1 || el.currentSrc || el.src) ||
+    media[0];
   if (candidate) {
-    try { candidate.play(); return "playing"; } catch (e) {}
+    try {
+      const p = candidate.play();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+      return "playing";
+    } catch (e) {}
   }
   const btn = document.querySelector(
-    '[aria-label*="Pause" i], [aria-label*="Play" i], .ytp-play-button, [data-testid="control-button-playpause"]'
+    '#play-pause-button, [aria-label*="Pause" i], [aria-label*="Play" i], .ytp-play-button, [data-testid="control-button-playpause"]'
   );
   if (btn) { btn.click(); return "toggled"; }
   return "none";
 })();
 """
+TOGGLE_PLAY_JS = _TOGGLE_PLAY_JS
 
 AUDIO_MIXER_INJECT_JS = r"""
 (() => {
@@ -318,6 +369,7 @@ AUDIO_MIXER_INJECT_JS = r"""
 
   window.__fcSetMasterVolume = (val) => setMasterVolume(val, true);
   window.__fcGetMasterVolume = () => masterGain;
+  window.__fcGetTrackedMedia = () => Array.from(trackedMedia);
 
   window.addEventListener("message", (ev) => {
     const d = ev && ev.data;
@@ -360,6 +412,32 @@ _SET_MASTER_VOLUME_JS = r"""
   return target;
 })();
 """
+SET_MASTER_VOLUME_JS = _SET_MASTER_VOLUME_JS
+
+
+def wheel_volume_step(event) -> float:
+    """Convert a QWheelEvent vertical scroll gesture into a clamped [-0.12, 0.12] gain delta."""
+    pixel_dy = event.pixelDelta().y()
+    angle_dy = event.angleDelta().y()
+    if pixel_dy != 0:
+        dy = -pixel_dy if event.inverted() else pixel_dy
+        return max(-0.12, min(0.12, dy / 140.0))
+    if angle_dy != 0:
+        dy = -angle_dy if event.inverted() else angle_dy
+        return max(-0.12, min(0.12, (dy / 120.0) * 0.05))
+    return 0.0
+
+
+def volume_icon_name(volume: float, *, muted: bool = False) -> str:
+    """Return the flat vector icon name for the given gain and mute state."""
+    pct = int(round(max(0.0, min(1.0, float(volume))) * 100))
+    if muted or pct <= 0:
+        return "volume_muted"
+    if pct <= 33:
+        return "volume_low"
+    if pct <= 66:
+        return "volume_med"
+    return "volume_high"
 
 
 class BrowserPiPWindow(FloatingPiPWindow):
@@ -388,8 +466,11 @@ class BrowserPiPWindow(FloatingPiPWindow):
         self._on_dock_back = on_dock_back
         self._on_close_pip = on_close_pip
         self._view = None
-        self._volume: float = 1.0
-        self._last_nonzero_volume: float = 1.0
+        self._volume: float = max(0.0, min(1.0, float(getattr(tab, "master_volume", 1.0))))
+        self._last_nonzero_volume: float = max(
+            0.05,
+            min(1.0, float(getattr(tab, "last_nonzero_volume", self._volume if self._volume > 0.01 else 1.0))),
+        )
 
         super().__init__(
             host_parent,
@@ -425,19 +506,49 @@ class BrowserPiPWindow(FloatingPiPWindow):
         self.mute_btn.installEventFilter(self)
 
     def _build_extra_controls(self, controls_parent: QWidget, controls_row: QHBoxLayout) -> None:
-        play_btn = self._make_bar_btn("⏯", "Play / Pause media", controls_parent, self.toggle_play_pause)
+        self.play_btn = self._make_bar_btn("", "Play / Pause media", controls_parent, self.toggle_play_pause)
+        self.play_btn.setIconSize(QSize(13, 13))
         self.mute_btn = self._make_bar_btn(
-            "🔊",
+            "",
             "Click to Mute / Unmute · Scroll up/down to adjust volume",
             controls_parent,
             self.toggle_mute,
         )
-        controls_row.addWidget(play_btn)
+        self.mute_btn.setIconSize(QSize(13, 13))
+        controls_row.addWidget(self.play_btn)
         controls_row.addWidget(self.mute_btn)
+
+    def _is_media_playing(self) -> bool:
+        if getattr(self.tab, "has_playing_dom_media", False):
+            return True
+        if time.monotonic() < float(getattr(self.tab, "_pause_grace_until", 0.0)):
+            return False
+        if self._view is not None and self._view.page() is not None:
+            page = self._view.page()
+            if hasattr(page, "recentlyAudible") and page.recentlyAudible():
+                return True
+        return False
+
+    def _refresh_media_button_icons(self) -> None:
+        c = self.app.colors
+        playing = self._is_media_playing()
+        if hasattr(self, "play_btn"):
+            self.play_btn.setIcon(make_ui_icon("pause" if playing else "play", c["text"], size=13))
+            self.play_btn.setToolTip("Pause media" if playing else "Play media")
+        if hasattr(self, "mute_btn"):
+            page = self._view.page() if self._view is not None else None
+            muted = bool(page is not None and hasattr(page, "isAudioMuted") and page.isAudioMuted())
+            pct = int(round(self._volume * 100))
+            icon_name = volume_icon_name(self._volume, muted=muted)
+            icon_color = c["muted"] if (muted or pct <= 0) else (c["accent"] if playing else c["text"])
+            self.mute_btn.setIcon(make_ui_icon(icon_name, icon_color, size=13))
+            state_lbl = "Muted" if muted else f"{pct}%"
+            self.mute_btn.setToolTip(f"Volume: {state_lbl} · Click to Mute / Unmute · Scroll to adjust")
 
     def apply_theme(self) -> None:
         super().apply_theme()
         self.refresh_site_icon()
+        self._refresh_media_button_icons()
 
     # ------------------------------------------------------------------
     # View Attachment & Media Controls
@@ -456,6 +567,9 @@ class BrowserPiPWindow(FloatingPiPWindow):
                 self._volume = max(0.0, min(1.0, float(vol)))
                 if self._volume > 0.01:
                     self._last_nonzero_volume = self._volume
+                if hasattr(self.tab, "master_volume"):
+                    self.tab.master_volume = self._volume
+                    self.tab.last_nonzero_volume = self._last_nonzero_volume
                 if self._view is not None:
                     self.refresh_info()
                     if self._volume < 0.999:
@@ -475,6 +589,8 @@ class BrowserPiPWindow(FloatingPiPWindow):
                 view.page().runJavaScript(AUDIO_MIXER_INJECT_JS)
             except Exception:
                 pass
+            if self._volume < 0.999:
+                self._push_master_volume(self._volume)
         self.refresh_site_icon()
         self.refresh_info()
         self.sync_video_spotlight()
@@ -498,12 +614,6 @@ class BrowserPiPWindow(FloatingPiPWindow):
             except Exception:
                 pass
             if view.page() is not None:
-                # Restore independent PiP master output gain to 100% when docking back to a tab
-                if self._volume < 0.999:
-                    try:
-                        view.page().runJavaScript(_SET_MASTER_VOLUME_JS.replace("__GAIN__", "1.0000"))
-                    except Exception:
-                        pass
                 try:
                     view.page().runJavaScript(_CLEAR_SPOTLIGHT_JS)
                 except RuntimeError:
@@ -527,21 +637,7 @@ class BrowserPiPWindow(FloatingPiPWindow):
             raw_title,
             tooltip=f"{raw_title}\n{view.url().toString()}\nDrag to move · Double-click to return to tab",
         )
-
-        page = view.page()
-        muted = bool(page is not None and hasattr(page, "isAudioMuted") and page.isAudioMuted())
-        pct = int(round(self._volume * 100))
-        if muted or pct <= 0:
-            vol_icon = "🔇"
-        elif pct <= 30:
-            vol_icon = "🔈"
-        elif pct <= 65:
-            vol_icon = "🔉"
-        else:
-            vol_icon = "🔊"
-        self.mute_btn.setText(vol_icon)
-        state_lbl = "Muted" if muted else f"{pct}%"
-        self.mute_btn.setToolTip(f"Volume: {state_lbl} · Click to Mute / Unmute · Scroll to adjust")
+        self._refresh_media_button_icons()
 
     def _show_volume_indicator(self, pct: int, *, muted: bool = False) -> None:
         self.vol_lbl.setText("Muted" if muted else f"{pct}%")
@@ -569,6 +665,9 @@ class BrowserPiPWindow(FloatingPiPWindow):
         self._volume = clamped
         if clamped > 0.01:
             self._last_nonzero_volume = clamped
+        if hasattr(self.tab, "master_volume"):
+            self.tab.master_volume = clamped
+            self.tab.last_nonzero_volume = self._last_nonzero_volume
         muted = False
         if self._view is not None and self._view.page() is not None:
             page = self._view.page()
@@ -585,23 +684,23 @@ class BrowserPiPWindow(FloatingPiPWindow):
         self._notify_state_changed()
 
     def adjust_volume_by_wheel(self, event) -> None:
-        pixel_dy = event.pixelDelta().y()
-        angle_dy = event.angleDelta().y()
-        if pixel_dy != 0:
-            dy = -pixel_dy if event.inverted() else pixel_dy
-            step = max(-0.12, min(0.12, dy / 140.0))
-        elif angle_dy != 0:
-            dy = -angle_dy if event.inverted() else angle_dy
-            step = max(-0.12, min(0.12, (dy / 120.0) * 0.05))
-        else:
-            return
+        step = wheel_volume_step(event)
         if step == 0.0:
             return
         self.set_master_volume(self._volume + step, show_hud=True)
 
     def toggle_play_pause(self) -> None:
         if self._view is not None and self._view.page() is not None:
-            self._view.page().runJavaScript(_TOGGLE_PLAY_JS)
+            def _after_toggle(res):
+                if res == "paused":
+                    self.tab.has_playing_dom_media = False
+                    self.tab._pause_grace_until = time.monotonic() + 2.5
+                elif res == "playing":
+                    self.tab.has_playing_dom_media = True
+                    self.tab._pause_grace_until = 0.0
+                self.refresh_info()
+
+            self._view.page().runJavaScript(_TOGGLE_PLAY_JS, _after_toggle)
 
     def toggle_mute(self) -> None:
         if self._view is not None and self._view.page() is not None:

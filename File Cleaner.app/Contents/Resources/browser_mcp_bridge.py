@@ -160,7 +160,8 @@ def _pin_privacy_proxy() -> None:
     )
     tokens = [tok for tok in tokens if not tok.startswith(managed_prefixes)]
     tokens.append(f"--proxy-server=http://127.0.0.1:{port}")
-    tokens.append("--proxy-bypass-list=<-loopback>")
+    # Keep loopback (127.0.0.1 / localhost / ::1) off the privacy proxy so local 3D previews and dev servers connect directly.
+    tokens.append("--proxy-bypass-list=localhost;127.0.0.1;[::1]")
     tokens.append("--disable-quic")
     tokens.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(tokens)

@@ -1404,6 +1404,7 @@ class NotificationCenterPopover(QFrame):
         self._glass_border = QColor("#3A3D4A")
         self._glass_alpha = 242
         self._native_glass = False
+        self._native_glass_is_liquid = False
         self._glass_view = None
 
         root = QVBoxLayout(self)
@@ -1465,15 +1466,33 @@ class NotificationCenterPopover(QFrame):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._install_native_glass()
+        if sys.platform == "darwin":
+            QTimer.singleShot(0, self._install_native_glass)
+
+    def hideEvent(self, event) -> None:
+        self._remove_native_glass()
+        super().hideEvent(event)
+
+    def _remove_native_glass(self) -> None:
+        effect = self._glass_view
+        self._glass_view = None
+        self._native_glass = False
+        self._native_glass_is_liquid = False
+        self._glass_alpha = 246 if self.manager.dark_mode else 250
+        if effect is not None:
+            try:
+                effect.removeFromSuperview()
+            except Exception:
+                pass
 
     def _install_native_glass(self) -> None:
-        if self._native_glass or sys.platform != "darwin":
+        if sys.platform != "darwin" or not self.isVisible():
             return
         try:
-            from ctypes import c_void_p
             import objc
             import AppKit
             from AppKit import (
+                NSAppearance,
                 NSColor,
                 NSVisualEffectBlendingModeBehindWindow,
                 NSVisualEffectStateActive,
@@ -1481,55 +1500,109 @@ class NotificationCenterPopover(QFrame):
             )
 
             nsview = objc.objc_object(c_void_p=int(self.winId()))
-            nswindow = nsview.window()
-            if nswindow is None:
+            nswindow = nsview.window() if nsview is not None else None
+            host = nsview.superview() if nsview is not None else None
+            if nswindow is None or host is None:
                 return
+
             nswindow.setOpaque_(False)
             nswindow.setBackgroundColor_(NSColor.clearColor())
             nswindow.setHasShadow_(True)
+            appearance_name = (
+                getattr(AppKit, "NSAppearanceNameDarkAqua", "NSAppearanceNameDarkAqua")
+                if self.manager.dark_mode
+                else getattr(AppKit, "NSAppearanceNameAqua", "NSAppearanceNameAqua")
+            )
+            appearance = NSAppearance.appearanceNamed_(appearance_name)
+            if appearance is not None:
+                nswindow.setAppearance_(appearance)
 
-            bounds = nsview.bounds()
-            autoresize = 18  # NSViewWidthSizable | NSViewHeightSizable
-            effect = None
-            glass_cls = getattr(AppKit, "NSGlassEffectView", None)
-            if glass_cls is not None:
+            frame = nsview.frame()
+            below = getattr(AppKit, "NSWindowBelow", -1)
+            autoresize = (
+                getattr(AppKit, "NSViewWidthSizable", 2)
+                | getattr(AppKit, "NSViewHeightSizable", 16)
+            )
+
+            effect = self._glass_view
+            if effect is not None and (effect.superview() != host or effect.window() != nswindow):
                 try:
-                    effect = glass_cls.alloc().initWithFrame_(bounds)
-                    if hasattr(effect, "setCornerRadius_"):
-                        effect.setCornerRadius_(self._corner_radius)
+                    effect.removeFromSuperview()
                 except Exception:
-                    effect = None
+                    pass
+                effect = None
+                self._glass_view = None
+
             if effect is None:
-                hud = getattr(
-                    AppKit,
-                    "NSVisualEffectMaterialHUDWindow",
-                    getattr(AppKit, "NSVisualEffectMaterialMenu", 13),
-                )
-                effect = NSVisualEffectView.alloc().initWithFrame_(bounds)
-                effect.setMaterial_(hud)
-                effect.setBlendingMode_(NSVisualEffectBlendingModeBehindWindow)
-                effect.setState_(NSVisualEffectStateActive)
-                if hasattr(effect, "setEmphasized_"):
-                    effect.setEmphasized_(True)
-            effect.setAutoresizingMask_(autoresize)
-            effect.setWantsLayer_(True)
-            layer = effect.layer()
-            if layer is not None:
-                layer.setCornerRadius_(self._corner_radius)
-                layer.setMasksToBounds_(True)
-            nsview.addSubview_positioned_relativeTo_(effect, -1, None)  # NSWindowBelow
-            self._glass_view = effect
+                is_liquid = False
+                glass_cls = getattr(AppKit, "NSGlassEffectView", None)
+                if glass_cls is not None:
+                    try:
+                        effect = glass_cls.alloc().initWithFrame_(frame)
+                        if hasattr(effect, "setCornerRadius_"):
+                            effect.setCornerRadius_(self._corner_radius)
+                        is_liquid = True
+                    except Exception:
+                        effect = None
+                if effect is None:
+                    hud = getattr(
+                        AppKit,
+                        "NSVisualEffectMaterialHUDWindow",
+                        getattr(AppKit, "NSVisualEffectMaterialMenu", 13),
+                    )
+                    effect = NSVisualEffectView.alloc().initWithFrame_(frame)
+                    effect.setMaterial_(hud)
+                    effect.setBlendingMode_(NSVisualEffectBlendingModeBehindWindow)
+                    effect.setState_(NSVisualEffectStateActive)
+                    if hasattr(effect, "setEmphasized_"):
+                        effect.setEmphasized_(True)
+                    effect.setWantsLayer_(True)
+                    layer = effect.layer()
+                    if layer is not None:
+                        layer.setCornerRadius_(self._corner_radius)
+                        layer.setMasksToBounds_(True)
+                effect.setAutoresizingMask_(autoresize)
+                # Insert as a sibling below QNSView so Qt widgets paint on top of the glass
+                host.addSubview_positioned_relativeTo_(effect, below, nsview)
+                self._glass_view = effect
+                self._native_glass_is_liquid = is_liquid
+            else:
+                effect.setFrame_(frame)
+                try:
+                    subviews = host.subviews()
+                    if subviews.indexOfObject_(effect) > subviews.indexOfObject_(nsview):
+                        effect.removeFromSuperview()
+                        host.addSubview_positioned_relativeTo_(effect, below, nsview)
+                except Exception:
+                    pass
+
+            nswindow.invalidateShadow()
             self._native_glass = True
             self._glass_alpha = 0
             self.update()
         except Exception:
             self._native_glass = False
+            self._native_glass_is_liquid = False
+            self._glass_alpha = 246 if self.manager.dark_mode else 250
+
+    def _sync_native_glass_frame(self) -> None:
+        if self._glass_view is None or sys.platform != "darwin":
+            return
+        try:
+            import objc
+
+            nsview = objc.objc_object(c_void_p=int(self.winId()))
+            if nsview is not None:
+                self._glass_view.setFrame_(nsview.frame())
+                nswindow = nsview.window()
+                if nswindow is not None:
+                    nswindow.invalidateShadow()
+        except Exception:
+            pass
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        outline = QPainterPath()
-        outline.addRoundedRect(QRectF(self.rect()), self._corner_radius, self._corner_radius)
-        self.setMask(QRegion(outline.toFillPolygon().toPolygon()))
+        self._sync_native_glass_frame()
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
@@ -1544,11 +1617,12 @@ class NotificationCenterPopover(QFrame):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(fill)
             painter.drawPath(path)
-        rim = QColor(self._glass_border)
-        rim.setAlpha(90 if dark else 120)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(rim, 1.0))
-        painter.drawPath(path)
+        if not self._native_glass_is_liquid:
+            rim = QColor(self._glass_border)
+            rim.setAlpha(90 if dark else 120)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(rim, 1.0))
+            painter.drawPath(path)
         painter.end()
 
     def apply_theme(self) -> None:
@@ -1559,6 +1633,8 @@ class NotificationCenterPopover(QFrame):
         self._glass_border = QColor(c["line"])
         if self._native_glass:
             self._glass_alpha = 0
+            if self.isVisible():
+                self._install_native_glass()
         else:
             self._glass_alpha = 246 if dark else 250
         self.setStyleSheet(f"""

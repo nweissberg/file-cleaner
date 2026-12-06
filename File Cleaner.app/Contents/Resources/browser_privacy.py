@@ -2026,3 +2026,22 @@ def forwarder_port() -> int:
 def shutdown_privacy() -> None:
     if _router is not None:
         _router.shutdown()
+
+
+def attach_direct_proxy_auth(page) -> None:
+    """Authenticate non-browser QWebEnginePages with the local privacy forwarder in direct mode."""
+    if page is None or not hasattr(page, "proxyAuthenticationRequired"):
+        return
+    if getattr(page, "_fc_direct_proxy_auth_cb", None) is not None:
+        return
+
+    def _on_proxy_auth(_request_url, authenticator, _proxy_host) -> None:
+        try:
+            secret = router().proxy_secret()
+        except Exception:
+            return
+        authenticator.setUser("direct")
+        authenticator.setPassword(secret)
+
+    page._fc_direct_proxy_auth_cb = _on_proxy_auth
+    page.proxyAuthenticationRequired.connect(_on_proxy_auth)

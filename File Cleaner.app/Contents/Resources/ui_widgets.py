@@ -402,6 +402,47 @@ def make_ui_icon(name: str, color: str | QColor, size: int = 15) -> QIcon:
         for cy in (3.6, 8.0, 12.4):
             painter.drawEllipse(QRectF(6.9, cy - 1.1, 2.2, 2.2))
 
+    elif name == "play":
+        tri = QPainterPath()
+        tri.moveTo(4.6, 3.0)
+        tri.lineTo(12.8, 8.0)
+        tri.lineTo(4.6, 13.0)
+        tri.closeSubpath()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qcolor)
+        painter.drawPath(tri)
+
+    elif name == "pause":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qcolor)
+        painter.drawRoundedRect(QRectF(4.0, 3.1, 2.7, 9.8), 0.7, 0.7)
+        painter.drawRoundedRect(QRectF(9.3, 3.1, 2.7, 9.8), 0.7, 0.7)
+
+    elif name in ("volume", "volume_high", "volume_med", "volume_low", "volume_muted"):
+        body = QPainterPath()
+        body.moveTo(2.2, 6.1)
+        body.lineTo(5.0, 6.1)
+        body.lineTo(8.3, 3.4)
+        body.lineTo(8.3, 12.6)
+        body.lineTo(5.0, 9.9)
+        body.lineTo(2.2, 9.9)
+        body.closeSubpath()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qcolor)
+        painter.drawPath(body)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if name == "volume_muted":
+            painter.setPen(thin)
+            painter.drawLine(QPointF(10.3, 6.1), QPointF(13.7, 9.9))
+            painter.drawLine(QPointF(13.7, 6.1), QPointF(10.3, 9.9))
+        elif name == "volume_med":
+            painter.setPen(thin)
+            painter.drawArc(QRectF(6.0, 5.7, 4.6, 4.6), -48 * 16, 96 * 16)
+        elif name in ("volume", "volume_high"):
+            painter.setPen(thin)
+            painter.drawArc(QRectF(6.0, 5.7, 4.6, 4.6), -48 * 16, 96 * 16)
+            painter.drawArc(QRectF(3.8, 3.5, 9.0, 9.0), -50 * 16, 100 * 16)
+
     elif name == "incognito":
         # Classic incognito hat + glasses silhouette
         hat = QPainterPath()

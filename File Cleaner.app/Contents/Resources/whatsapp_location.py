@@ -301,7 +301,13 @@ class LocationDialog(QDialog):
             profile.setHttpUserAgent(profile.httpUserAgent() + " FileCleaner/1.0")
             profile_owner._location_map_profile = profile
         self.view = QWebEngineView(self)
-        self.view.setPage(MapPage(profile_owner._location_map_profile, self.view))
+        map_page = MapPage(profile_owner._location_map_profile, self.view)
+        try:
+            import browser_privacy
+            browser_privacy.attach_direct_proxy_auth(map_page)
+        except Exception:
+            pass
+        self.view.setPage(map_page)
         self.view.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
         self.view.loadFinished.connect(self._map_loaded)
         self.map_box = QStackedWidget()

@@ -4011,6 +4011,8 @@ class FileCleaner(QMainWindow):
             return
         self.preview_panel.stop_media()
         if self._preview_pip_window is not None:
+            self._preview_pip_window.finish_geometry_anim()
+            self._last_preview_pip_state = self._preview_pip_window.window_state()
             self._preview_pip_window.hide()
             self.schedule_pip_workspace_save()
             return

@@ -197,6 +197,11 @@ from preview_renderers import (
 def _configure_web_view(view):
     view.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
     page = install_pointer_lock_on_view(view) or view.page()
+    try:
+        import browser_privacy
+        browser_privacy.attach_direct_proxy_auth(page)
+    except Exception:
+        pass
     page.setBackgroundColor(QColor("#111620"))
     settings = view.settings()
     if QWebEngineSettings is not None:
@@ -4992,7 +4997,10 @@ class PreviewPanel(QFrame):
             return
         pip = enter()
         if pip is not None and hasattr(pip, "toggle_maximize"):
-            QTimer.singleShot(0, pip.toggle_maximize)
+            QTimer.singleShot(
+                0,
+                lambda p=pip: p.toggle_maximize() if not getattr(p, "_maximized", False) else None,
+            )
 
     def set_pip_mode(self, in_pip: bool, pip_window=None) -> None:
         self.in_pip = bool(in_pip)

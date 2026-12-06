@@ -65,6 +65,8 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QStackedWidget,
+    QTabBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -73,7 +75,14 @@ from ui_widgets import (
     make_ui_icon, tab_scroll_pixels, workspace_tab_styles,
 )
 from element_picker import ElementPicker
-from browser_pip import AUDIO_MIXER_INJECT_JS, BrowserPiPWindow
+from browser_pip import (
+    AUDIO_MIXER_INJECT_JS,
+    SET_MASTER_VOLUME_JS,
+    TOGGLE_PLAY_JS,
+    BrowserPiPWindow,
+    volume_icon_name,
+    wheel_volume_step,
+)
 from totp_manager import TOTPAuthenticatorDialog, TOTPVault
 from chrome_sync import (
     ChromeConnectDialog,
@@ -894,7 +903,11 @@ class _TabScrollArea(QScrollArea):
 
 
 class _BrowserTabBar(WorkspaceTabBar):
-    """WorkspaceTabBar wrapper forwarding layout/wheel hooks and configuring PiP tear-off."""
+    """WorkspaceTabBar wrapper with PiP tear-off and inline flat media/volume controls."""
+
+    MEDIA_MIN_TAB_WIDTH = 166
+    BASE_SLOT_WIDTH = 22
+    MEDIA_SLOT_WIDTH = 65
 
     def __init__(
         self,
@@ -906,10 +919,18 @@ class _BrowserTabBar(WorkspaceTabBar):
         strip_widget=None,
         on_layout_changed=None,
         on_wheel=None,
+        on_play_pause=None,
+        on_toggle_mute=None,
+        on_tab_wheel=None,
+        tab_has_media_controls=None,
     ):
         super().__init__(parent)
         self._on_layout_changed = on_layout_changed
         self._on_wheel = on_wheel
+        self._on_play_pause = on_play_pause
+        self._on_toggle_mute = on_toggle_mute
+        self._on_tab_wheel = on_tab_wheel
+        self._tab_has_media_controls = tab_has_media_controls
         self.configure_tear_off(
             tab_for_index=tab_for_index,
             can_tear_off=can_tear_off,
@@ -917,10 +938,164 @@ class _BrowserTabBar(WorkspaceTabBar):
             strip_widget=strip_widget,
         )
 
+    def _index_for_holder(self, holder: QWidget | None) -> int:
+        if holder is None:
+            return -1
+        side = QTabBar.ButtonPosition.RightSide
+        for idx in range(self.count()):
+            if self.tabButton(idx, side) is holder:
+                return idx
+        return -1
+
+    def _tab_for_holder(self, holder: QWidget | None):
+        idx = self._index_for_holder(holder)
+        if idx >= 0 and callable(self._tear_off_tab_for_index):
+            return self._tear_off_tab_for_index(idx)
+        return None
+
+    def tabSizeHint(self, index: int) -> QSize:
+        base_w = self._tab_width()
+        if callable(self._tear_off_tab_for_index) and callable(self._tab_has_media_controls):
+            tab = self._tear_off_tab_for_index(index)
+            if tab is not None and self._tab_has_media_controls(tab):
+                base_w = max(base_w, self.MEDIA_MIN_TAB_WIDTH)
+        return QSize(base_w, self.TAB_HEIGHT)
+
+    def sizeHint(self) -> QSize:
+        total_w = sum(self.tabSizeHint(i).width() for i in range(self.count()))
+        return QSize(total_w, self.TAB_HEIGHT)
+
     def tabInserted(self, index: int) -> None:
         super().tabInserted(index)
+        holder = self.tabButton(index, QTabBar.ButtonPosition.RightSide)
+        if holder is not None and holder.layout() is not None and not hasattr(holder, "_fc_vol_btn"):
+            layout = holder.layout()
+            layout.setSpacing(2)
+
+            play_btn = QToolButton(holder)
+            play_btn.setObjectName("BrowserTabMediaBtn")
+            play_btn.setFixedSize(16, 16)
+            play_btn.setIconSize(QSize(11, 11))
+            play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            play_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            play_btn.setToolTip("Play / Pause media")
+            play_btn.hide()
+
+            vol_btn = QToolButton(holder)
+            vol_btn.setObjectName("BrowserTabMediaBtn")
+            vol_btn.setFixedSize(16, 16)
+            vol_btn.setIconSize(QSize(12, 12))
+            vol_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            vol_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            vol_btn.setToolTip("Click to Mute / Unmute · Scroll to adjust volume")
+            vol_btn.hide()
+
+            sep_wrap = QWidget(holder)
+            sep_wrap.setFixedSize(5, 16)
+            sep_wrap.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            sep_lay = QHBoxLayout(sep_wrap)
+            sep_lay.setContentsMargins(2, 3, 2, 3)
+            sep_lay.setSpacing(0)
+            sep_line = QFrame(sep_wrap)
+            sep_line.setObjectName("BrowserTabMediaSep")
+            sep_line.setFixedSize(1, 10)
+            sep_line.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            sep_lay.addWidget(sep_line)
+            sep_wrap.hide()
+
+            layout.insertWidget(0, play_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+            layout.insertWidget(1, vol_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+            layout.insertWidget(2, sep_wrap, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            holder._fc_play_btn = play_btn
+            holder._fc_vol_btn = vol_btn
+            holder._fc_media_sep = sep_wrap
+
+            def _on_play_click(_checked=False, h=holder):
+                tab = self._tab_for_holder(h)
+                if tab is not None and callable(self._on_play_pause):
+                    self._on_play_pause(tab)
+
+            def _on_mute_click(_checked=False, h=holder):
+                tab = self._tab_for_holder(h)
+                if tab is not None and callable(self._on_toggle_mute):
+                    self._on_toggle_mute(tab)
+
+            play_btn.clicked.connect(_on_play_click)
+            vol_btn.clicked.connect(_on_mute_click)
+
+            holder.installEventFilter(self)
+            play_btn.installEventFilter(self)
+            vol_btn.installEventFilter(self)
+
         if callable(self._on_layout_changed):
             self._on_layout_changed()
+
+    def _clamp_holder_inside_tab(self, index: int, holder: QWidget | None = None) -> None:
+        if not (0 <= index < self.count()):
+            return
+        if holder is None:
+            holder = self.tabButton(index, QTabBar.ButtonPosition.RightSide)
+        if holder is None:
+            return
+        rect = self.tabRect(index)
+        if rect.isNull() or rect.width() <= 0:
+            return
+        if holder.geometry().right() > rect.right() or holder.x() < rect.left():
+            target_x = max(rect.left() + 2, rect.right() - holder.width())
+            target_y = rect.top() + max(0, (rect.height() - holder.height()) // 2)
+            holder.move(target_x, target_y)
+
+    def set_tab_media_controls(
+        self,
+        index: int,
+        *,
+        visible: bool,
+        playing: bool,
+        muted: bool,
+        volume: float,
+        colors: dict,
+    ) -> None:
+        if not (0 <= index < self.count()):
+            return
+        holder = self.tabButton(index, QTabBar.ButtonPosition.RightSide)
+        if holder is None or not hasattr(holder, "_fc_vol_btn"):
+            return
+        play_btn: QToolButton = holder._fc_play_btn
+        vol_btn: QToolButton = holder._fc_vol_btn
+        media_sep: QWidget = holder._fc_media_sep
+
+        play_btn.setVisible(visible)
+        vol_btn.setVisible(visible)
+        media_sep.setVisible(visible)
+
+        if visible:
+            play_icon = "pause" if playing else "play"
+            play_color = colors["text"] if playing else colors["muted"]
+            play_btn.setIcon(make_ui_icon(play_icon, play_color, size=11))
+            play_btn.setToolTip("Pause media" if playing else "Play media")
+
+            pct = int(round(max(0.0, min(1.0, float(volume))) * 100))
+            v_icon = volume_icon_name(volume, muted=muted)
+            v_color = colors["muted"] if (muted or pct <= 0) else (colors["accent"] if playing else colors["text"])
+            vol_btn.setIcon(make_ui_icon(v_icon, v_color, size=12))
+            state_lbl = "Muted" if muted else f"{pct}%"
+            vol_btn.setToolTip(f"Volume: {state_lbl} · Click to Mute / Unmute · Scroll to adjust")
+
+        target_w = self.MEDIA_SLOT_WIDTH if visible else self.BASE_SLOT_WIDTH
+        if holder.width() != target_w or holder.height() != 18:
+            holder.setFixedSize(target_w, 18)
+            holder.resize(target_w, 18)
+            holder.updateGeometry()
+            # QTabBar ignores LayoutRequest when a tabButton changes size, causing buttons
+            # to overflow out of the tab. FontChange triggers QTabBarPrivate::refresh() ->
+            # layoutTabs(), repositioning rightWidget flush inside the tab and re-eliding text.
+            QApplication.sendEvent(self, QEvent(QEvent.Type.FontChange))
+            self._clamp_holder_inside_tab(index, holder)
+            if callable(self._on_layout_changed):
+                self._on_layout_changed()
+        else:
+            self._clamp_holder_inside_tab(index, holder)
 
     def tabRemoved(self, index: int) -> None:
         super().tabRemoved(index)
@@ -929,10 +1104,31 @@ class _BrowserTabBar(WorkspaceTabBar):
 
     def tabLayoutChange(self) -> None:
         super().tabLayoutChange()
+        for idx in range(self.count()):
+            self._clamp_holder_inside_tab(idx)
         if callable(self._on_layout_changed):
             self._on_layout_changed()
 
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.Type.Wheel and callable(self._on_tab_wheel):
+            holder = obj if hasattr(obj, "_fc_vol_btn") else (
+                obj.parentWidget() if isinstance(obj, QWidget) and hasattr(obj.parentWidget(), "_fc_vol_btn") else None
+            )
+            if holder is not None:
+                tab = self._tab_for_holder(holder)
+                if tab is not None and self._on_tab_wheel(tab, event, force=(obj is holder._fc_vol_btn or obj is holder._fc_play_btn)):
+                    event.accept()
+                    return True
+        return super().eventFilter(obj, event)
+
     def wheelEvent(self, event: QWheelEvent) -> None:
+        if callable(self._on_tab_wheel) and callable(self._tear_off_tab_for_index):
+            idx = self.tabAt(event.position().toPoint())
+            if idx >= 0:
+                tab = self._tear_off_tab_for_index(idx)
+                if tab is not None and self._on_tab_wheel(tab, event, force=False):
+                    event.accept()
+                    return
         if callable(self._on_wheel) and self._on_wheel(event):
             return
         super().wheelEvent(event)
@@ -1192,7 +1388,21 @@ class _BrowserTab(QWidget):
         self.site_icon = QIcon()
         self.site_icon_origin: tuple[str, str, int] | None = None
         self.has_playing_dom_media = False
+        self.has_dom_media = False
+        self.media_controls_active = False
+        self._pause_grace_until: float = 0.0
+        self._media_state_epoch: int = 0
         self.media_title = ""
+        self.master_volume: float = 1.0
+        self.last_nonzero_volume: float = 1.0
+        self._vol_flush_timer = QTimer(self)
+        self._vol_flush_timer.setSingleShot(True)
+        self._vol_flush_timer.setInterval(16)
+        self._vol_flush_timer.timeout.connect(self.push_master_volume)
+        self._vol_hud_timer = QTimer(self)
+        self._vol_hud_timer.setSingleShot(True)
+        self._vol_hud_timer.setInterval(1100)
+        self._vol_hud_timer.timeout.connect(self._hide_vol_hud)
         self.load_progress = 100
         self.is_loading = False
         self.load_epoch = 0
@@ -1334,6 +1544,119 @@ class _BrowserTab(QWidget):
             except Exception:
                 pass
         self.has_playing_dom_media = False
+        self._pause_grace_until = time.monotonic() + 2.5
+
+    def reset_media_controls(self) -> None:
+        self.has_playing_dom_media = False
+        self.has_dom_media = False
+        self.media_controls_active = False
+        self._pause_grace_until = 0.0
+        self.media_title = ""
+        self._vol_hud_timer.stop()
+        if hasattr(self.browser, "_hide_tab_volume_hud"):
+            self.browser._hide_tab_volume_hud(self)
+
+    def _hide_vol_hud(self) -> None:
+        if hasattr(self.browser, "_hide_tab_volume_hud"):
+            self.browser._hide_tab_volume_hud(self)
+
+    def _show_vol_hud(self, pct: int, *, muted: bool = False) -> None:
+        self._vol_hud_timer.start()
+        if hasattr(self.browser, "_refresh_tab_media_controls"):
+            self.browser._refresh_tab_media_controls(self)
+        if hasattr(self.browser, "_show_tab_volume_hud"):
+            self.browser._show_tab_volume_hud(self, pct=pct, muted=muted)
+
+    def ensure_audio_mixer(self) -> None:
+        if self.view is None or self.view.page() is None:
+            return
+        try:
+            self.view.page().runJavaScript(AUDIO_MIXER_INJECT_JS)
+        except Exception:
+            pass
+        if self.master_volume < 0.999:
+            self.push_master_volume()
+
+    def push_master_volume(self, gain: float | None = None) -> None:
+        if self.view is None or self.view.page() is None:
+            return
+        val = self.master_volume if gain is None else float(gain)
+        clamped = max(0.0, min(1.0, val))
+        js = SET_MASTER_VOLUME_JS.replace("__GAIN__", f"{clamped:.4f}")
+        try:
+            self.view.page().runJavaScript(js)
+        except Exception:
+            pass
+
+    def set_master_volume(self, volume: float, *, show_hud: bool = True) -> None:
+        clamped = max(0.0, min(1.0, float(volume)))
+        self.master_volume = clamped
+        if clamped > 0.01:
+            self.last_nonzero_volume = clamped
+        self.media_controls_active = True
+        muted = False
+        if self.view is not None and self.view.page() is not None:
+            page = self.view.page()
+            if clamped > 0.0 and hasattr(page, "isAudioMuted") and page.isAudioMuted():
+                if hasattr(page, "setAudioMuted"):
+                    page.setAudioMuted(False)
+            muted = bool(hasattr(page, "isAudioMuted") and page.isAudioMuted())
+        if show_hud:
+            self._show_vol_hud(int(round(clamped * 100)), muted=muted)
+        elif hasattr(self.browser, "_refresh_tab_media_controls"):
+            self.browser._refresh_tab_media_controls(self)
+        if not self._vol_flush_timer.isActive():
+            self.push_master_volume(clamped)
+            self._vol_flush_timer.start()
+
+    def toggle_mute(self, *, show_hud: bool = True) -> None:
+        if self.view is None or self.view.page() is None:
+            return
+        page = self.view.page()
+        if not hasattr(page, "setAudioMuted"):
+            return
+        self.media_controls_active = True
+        currently_muted = bool(page.isAudioMuted())
+        if currently_muted or self.master_volume <= 0.005:
+            page.setAudioMuted(False)
+            if self.master_volume <= 0.005:
+                restore = self.last_nonzero_volume if self.last_nonzero_volume > 0.05 else 0.5
+                self.set_master_volume(restore, show_hud=show_hud)
+                return
+            if show_hud:
+                self._show_vol_hud(int(round(self.master_volume * 100)), muted=False)
+            elif hasattr(self.browser, "_refresh_tab_media_controls"):
+                self.browser._refresh_tab_media_controls(self)
+        else:
+            page.setAudioMuted(True)
+            if show_hud:
+                self._show_vol_hud(0, muted=True)
+            elif hasattr(self.browser, "_refresh_tab_media_controls"):
+                self.browser._refresh_tab_media_controls(self)
+
+    def toggle_play_pause(self) -> None:
+        if self.view is None or self.view.page() is None:
+            return
+        self.media_controls_active = True
+        self._media_state_epoch += 1
+
+        def _after_toggle(res):
+            if res == "paused":
+                self.has_playing_dom_media = False
+                self._pause_grace_until = time.monotonic() + 2.5
+            elif res == "playing":
+                self.has_playing_dom_media = True
+                self._pause_grace_until = 0.0
+            elif res == "toggled":
+                self.has_playing_dom_media = not self.has_playing_dom_media
+                self._pause_grace_until = 0.0 if self.has_playing_dom_media else (time.monotonic() + 2.5)
+            if hasattr(self.browser, "_on_tab_audio_changed"):
+                self.browser._on_tab_audio_changed(self)
+
+        try:
+            self.view.page().runJavaScript(TOGGLE_PLAY_JS, _after_toggle)
+        except Exception:
+            pass
 
     def set_background_color(self, color: QColor) -> None:
         if self.view is not None and self.view.page() is not None:
@@ -1365,6 +1688,8 @@ class _BrowserTab(QWidget):
 
     def destroy_web_objects(self) -> None:
         """Detach DevTools and delete QWebEnginePage before QWebEngineProfile teardown."""
+        self._vol_flush_timer.stop()
+        self._vol_hud_timer.stop()
         if getattr(self, "cursor_overlay", None) is not None:
             try:
                 self.cursor_overlay.cleanup()
@@ -2581,6 +2906,7 @@ class ChromiumBrowserWidget(QWidget):
                 "file_preview": tab.is_file_preview,
                 "zoom": view.zoomFactor(),
                 "muted": view.page().isAudioMuted(),
+                "volume": round(float(tab.master_volume), 4),
                 "scroll": tab.restore_scroll or [round(point.x()), round(point.y())],
                 "devtools": tab.splitter.sizes() if tab.devtools_visible else None,
             }
@@ -2684,6 +3010,14 @@ class ChromiumBrowserWidget(QWidget):
         if type(zoom) in (float, int) and 0.25 <= zoom <= 4.0:
             view.setZoomFactor(zoom)
         view.page().setAudioMuted(record.get("muted") is True)
+        vol = record.get("volume")
+        if type(vol) in (float, int):
+            clamped_vol = max(0.0, min(1.0, float(vol)))
+            tab.master_volume = clamped_vol
+            if clamped_vol > 0.01:
+                tab.last_nonzero_volume = clamped_vol
+            if clamped_vol < 0.999:
+                tab.media_controls_active = True
         sizes = record.get("devtools")
         if isinstance(sizes, list) and len(sizes) == 2 and all(type(v) is int and v > 0 for v in sizes):
             tab.toggle_devtools(True)
@@ -2814,6 +3148,10 @@ class ChromiumBrowserWidget(QWidget):
             strip_widget=self.tab_strip,
             on_layout_changed=self._schedule_tab_bar_sync,
             on_wheel=self._handle_tab_strip_wheel,
+            on_play_pause=lambda t: t.toggle_play_pause(),
+            on_toggle_mute=lambda t: t.toggle_mute(show_hud=True),
+            on_tab_wheel=self._handle_tab_wheel,
+            tab_has_media_controls=self._tab_has_media_controls,
         )
         self.tab_bar.setIconSize(QSize(16, 16))
         self.tab_bar.setMovable(True)
@@ -3101,6 +3439,32 @@ class ChromiumBrowserWidget(QWidget):
         self.hover_pill.hide()
         self.hover_pill.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
+        # Floating non-blocking volume HUD anchored below the tab's speaker icon (zero tab layout shift)
+        self._vol_hud_tab: _BrowserTab | None = None
+        self.tab_vol_hud = QFrame(self)
+        self.tab_vol_hud.setObjectName("BrowserTabVolHud")
+        self.tab_vol_hud.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        hud_row = QHBoxLayout(self.tab_vol_hud)
+        hud_row.setContentsMargins(8, 4, 8, 4)
+        hud_row.setSpacing(6)
+        self.tab_vol_hud_icon = QLabel("", self.tab_vol_hud)
+        self.tab_vol_hud_icon.setFixedSize(12, 12)
+        self.tab_vol_hud_icon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.tab_vol_hud_bar = QProgressBar(self.tab_vol_hud)
+        self.tab_vol_hud_bar.setObjectName("BrowserTabVolHudBar")
+        self.tab_vol_hud_bar.setRange(0, 100)
+        self.tab_vol_hud_bar.setTextVisible(False)
+        self.tab_vol_hud_bar.setFixedSize(48, 4)
+        self.tab_vol_hud_bar.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.tab_vol_hud_label = QLabel("100%", self.tab_vol_hud)
+        self.tab_vol_hud_label.setObjectName("BrowserTabVolHudLabel")
+        self.tab_vol_hud_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.tab_vol_hud_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        hud_row.addWidget(self.tab_vol_hud_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        hud_row.addWidget(self.tab_vol_hud_bar, 0, Qt.AlignmentFlag.AlignVCenter)
+        hud_row.addWidget(self.tab_vol_hud_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.tab_vol_hud.hide()
+
         # 7. Download Shelf (bottom bar, shown when a file downloads)
         self.download_bar = QFrame(self)
         self.download_bar.setObjectName("BrowserDownloadBar")
@@ -3199,6 +3563,42 @@ class ChromiumBrowserWidget(QWidget):
                 background: transparent;
             }}
             {workspace_tab_styles(c)}
+            #BrowserTabMediaBtn {{
+                background: transparent;
+                border: none;
+                border-radius: 4px;
+                padding: 0px;
+            }}
+            #BrowserTabMediaBtn:hover {{
+                background: {c["button_hover"]};
+            }}
+            #BrowserTabMediaBtn:pressed {{
+                background: {c["button_bg"]};
+            }}
+            #BrowserTabMediaSep {{
+                background: {c["line"]};
+                border: none;
+            }}
+            #BrowserTabVolHud {{
+                background: {c["surface"]};
+                border: 1px solid {c["line"]};
+                border-radius: 10px;
+            }}
+            #BrowserTabVolHudBar {{
+                background: {c["line"]};
+                border: none;
+                border-radius: 2px;
+            }}
+            #BrowserTabVolHudBar::chunk {{
+                background: {c["accent"]};
+                border-radius: 2px;
+            }}
+            #BrowserTabVolHudLabel {{
+                color: {c["text"]};
+                font-size: 10px;
+                font-weight: 700;
+                background: transparent;
+            }}
             #BrowserNavBar {{
                 background: {c["surface"]};
                 border-bottom: 1px solid {c["line"]};
@@ -3371,6 +3771,8 @@ class ChromiumBrowserWidget(QWidget):
             tab.set_background_color(bg_color)
             if tab.is_newtab:
                 self._load_newtab_into(tab)
+            else:
+                self._refresh_tab_media_controls(tab)
         for pip_win in self._pip_windows.values():
             pip_win.apply_theme()
 
@@ -3516,6 +3918,7 @@ class ChromiumBrowserWidget(QWidget):
 
     def _load_newtab_into(self, tab: _BrowserTab) -> None:
         tab.is_newtab = True
+        tab.reset_media_controls()
         if getattr(tab, "incognito", False):
             tab.view.setHtml(self._incognito_start_html(), QUrl(_NEWTAB_URL))
             self._refresh_tab_label(tab, override_title="Incognito")
@@ -3537,6 +3940,7 @@ class ChromiumBrowserWidget(QWidget):
     def close_tab_widget(self, tab: _BrowserTab) -> None:
         if tab not in self._tabs:
             return
+        self._hide_tab_volume_hud(tab)
         if tab in self._pip_windows:
             pip_win = self._pip_windows.pop(tab, None)
             if pip_win is not None:
@@ -3547,6 +3951,7 @@ class ChromiumBrowserWidget(QWidget):
             self._refresh_pip_strip_button()
         if self._element_picker is not None and self._element_picker.view is tab.view:
             self._cancel_element_picker()
+        self._hide_tab_volume_hud(tab)
         url_str = tab.view.url().toString() if tab.view is not None else ""
         was_incognito = bool(getattr(tab, "incognito", False))
         if url_str and not tab.is_newtab and url_str != _NEWTAB_URL and not was_incognito:
@@ -3595,6 +4000,7 @@ class ChromiumBrowserWidget(QWidget):
             self._bar_tabs.insert(to_idx, tab)
             bar_iter = iter(self._bar_tabs)
             self._tabs = [t if t.in_pip else next(bar_iter) for t in self._tabs]
+            self._hide_tab_volume_hud()
 
     def _on_tab_changed(self, index: int) -> None:
         if not (0 <= index < len(self._bar_tabs)):
@@ -3692,6 +4098,7 @@ class ChromiumBrowserWidget(QWidget):
         if target == start:
             return
         self._stop_tab_scroll_anim()
+        self._hide_tab_volume_hud()
         anim = QVariantAnimation(self)
         anim.setDuration(140)
         anim.setStartValue(start)
@@ -3709,6 +4116,7 @@ class ChromiumBrowserWidget(QWidget):
         delta = tab_scroll_pixels(event)
         if delta:
             self._stop_tab_scroll_anim()
+            self._hide_tab_volume_hud()
             hbar.setValue(hbar.value() + delta)
             event.accept()
             return True
@@ -3751,16 +4159,9 @@ class ChromiumBrowserWidget(QWidget):
             title = f"Incognito · {title}"
         bar_idx = self.bar_index_of(tab)
         if bar_idx >= 0:
-            page = tab.view.page()
-            prefix = ""
-            if page is not None:
-                if hasattr(page, "isAudioMuted") and page.isAudioMuted():
-                    prefix += "🔇 "
-                elif hasattr(page, "recentlyAudible") and page.recentlyAudible():
-                    prefix += "🔊 "
-            display = f"{prefix}{title}"
-            self.tab_bar.setTabText(bar_idx, display)
+            self.tab_bar.setTabText(bar_idx, title)
             self.tab_bar.setTabToolTip(bar_idx, f"{title}\n{tab.view.url().toString()}")
+            self._refresh_tab_media_controls(tab)
         if tab in self._pip_windows:
             self._pip_windows[tab].refresh_info()
         if tab is self.current_tab() and callable(self._on_title_changed):
@@ -3991,7 +4392,9 @@ class ChromiumBrowserWidget(QWidget):
         origin = (url.scheme(), url.host(), url.port())
         if tab.site_icon_origin != origin:
             tab.site_icon_origin = origin
+            tab.reset_media_controls()
             self._set_tab_icon(tab, QIcon())
+            self._refresh_tab_media_controls(tab)
         if url_str and url_str != _NEWTAB_URL:
             tab.is_newtab = False
             if tab.restore_url is None and not getattr(tab, "incognito", False):
@@ -4111,6 +4514,7 @@ class ChromiumBrowserWidget(QWidget):
         if _ok:
             self._load_tab_favicon(tab)
         tab.inject_tab_identity()
+        tab.ensure_audio_mixer()
         tab.telemetry.record_event("load_finished", {"ok": bool(_ok), "url": tab.view.url().toString()})
         if tab.restore_url is not None:
             if _ok and tab.view.url() == tab.restore_url and tab.restore_scroll:
@@ -4494,11 +4898,17 @@ class ChromiumBrowserWidget(QWidget):
             if not tab.is_newtab:
                 menu.addAction("Duplicate Tab", lambda u=tab.view.url(): self.new_tab(u, switch=True))
             page = tab.view.page()
+            if self._tab_has_media_controls(tab):
+                playing = self.is_tab_playing_media(tab)
+                menu.addAction(
+                    "Pause Media" if playing else "Play Media",
+                    lambda t=tab: t.toggle_play_pause(),
+                )
             if page is not None and hasattr(page, "isAudioMuted"):
                 muted = page.isAudioMuted()
                 menu.addAction(
                     "Unmute Tab" if muted else "Mute Tab",
-                    lambda p=page, m=not muted: p.setAudioMuted(m),
+                    lambda t=tab: t.toggle_mute(show_hud=True),
                 )
         elif self._pip_windows:
             menu.addSeparator()
@@ -5496,7 +5906,114 @@ class ChromiumBrowserWidget(QWidget):
     # Multi-Tab Picture in Picture & Media State
     # ------------------------------------------------------------------
 
+    def _tab_has_media_controls(self, tab: _BrowserTab) -> bool:
+        if tab is None or tab.is_newtab or tab.view is None or tab.view.page() is None:
+            return False
+        page = tab.view.page()
+        muted = bool(hasattr(page, "isAudioMuted") and page.isAudioMuted())
+        audible = bool(hasattr(page, "recentlyAudible") and page.recentlyAudible())
+        return bool(
+            audible
+            or muted
+            or tab.has_playing_dom_media
+            or tab.media_controls_active
+            or tab.master_volume < 0.999
+        )
+
+    def _refresh_tab_media_controls(self, tab: _BrowserTab) -> None:
+        if tab not in self._tabs or not hasattr(self, "tab_bar"):
+            return
+        bar_idx = self.bar_index_of(tab)
+        if bar_idx < 0:
+            return
+        page = tab.view.page() if tab.view is not None else None
+        visible = self._tab_has_media_controls(tab)
+        playing = self.is_tab_playing_media(tab)
+        muted = bool(page is not None and hasattr(page, "isAudioMuted") and page.isAudioMuted())
+        self.tab_bar.set_tab_media_controls(
+            bar_idx,
+            visible=visible,
+            playing=playing,
+            muted=muted,
+            volume=tab.master_volume,
+            colors=self.app.colors,
+        )
+
+    def _show_tab_volume_hud(self, tab: _BrowserTab, *, pct: int, muted: bool = False) -> None:
+        if tab not in self._tabs or not hasattr(self, "tab_vol_hud"):
+            return
+        bar_idx = self.bar_index_of(tab)
+        if bar_idx < 0:
+            self._hide_tab_volume_hud(tab)
+            return
+        self._vol_hud_tab = tab
+        c = self.app.colors
+        clamped_pct = max(0, min(100, int(pct)))
+        v_icon = volume_icon_name(clamped_pct / 100.0, muted=muted)
+        v_color = c["muted"] if (muted or clamped_pct <= 0) else c["accent"]
+        self.tab_vol_hud_icon.setPixmap(make_ui_icon(v_icon, v_color, size=12).pixmap(12, 12))
+        self.tab_vol_hud_bar.setValue(0 if muted else clamped_pct)
+        self.tab_vol_hud_label.setText("Muted" if muted else f"{clamped_pct}%")
+        self.tab_vol_hud.adjustSize()
+
+        anchor_x = None
+        holder = self.tab_bar.tabButton(bar_idx, QTabBar.ButtonPosition.RightSide)
+        vol_btn = getattr(holder, "_fc_vol_btn", None) if holder is not None else None
+        if vol_btn is not None and vol_btn.isVisible():
+            anchor_x = vol_btn.mapTo(self, vol_btn.rect().center()).x()
+        else:
+            rect = self.tab_bar.tabRect(bar_idx)
+            if not rect.isNull():
+                anchor_x = self.tab_bar.mapTo(self, rect.center()).x()
+        if anchor_x is None:
+            anchor_x = self.width() // 2
+        strip_bottom = self.tab_strip.mapTo(self, QPoint(0, self.tab_strip.height())).y()
+        hud_w = self.tab_vol_hud.width()
+        x = max(8, min(max(8, self.width() - hud_w - 8), anchor_x - hud_w // 2))
+        y = strip_bottom + 4
+        self.tab_vol_hud.move(x, y)
+        self.tab_vol_hud.raise_()
+        self.tab_vol_hud.show()
+
+    def _hide_tab_volume_hud(self, tab: _BrowserTab | None = None) -> None:
+        if not hasattr(self, "tab_vol_hud"):
+            return
+        if tab is not None and self._vol_hud_tab is not tab:
+            return
+        self._vol_hud_tab = None
+        self.tab_vol_hud.hide()
+
+    def _handle_tab_wheel(self, tab: _BrowserTab, event: QWheelEvent, *, force: bool = False) -> bool:
+        if tab is None or tab.is_newtab or tab.view is None or tab.view.page() is None:
+            return False
+        if not force:
+            px = event.pixelDelta()
+            ang = event.angleDelta()
+            if not px.isNull():
+                if px.y() == 0 or abs(px.y()) < abs(px.x()):
+                    return False
+            elif not ang.isNull():
+                if ang.y() == 0 or abs(ang.y()) < abs(ang.x()):
+                    return False
+            else:
+                return False
+            if not (self._tab_has_media_controls(tab) or tab.has_dom_media):
+                return False
+        step = wheel_volume_step(event)
+        if step == 0.0:
+            return force
+        tab.set_master_volume(tab.master_volume + step, show_hud=True)
+        return True
+
     def _on_tab_audio_changed(self, tab: _BrowserTab) -> None:
+        if tab in self._tabs and tab.view is not None and tab.view.page() is not None:
+            page = tab.view.page()
+            if (
+                (hasattr(page, "recentlyAudible") and page.recentlyAudible())
+                or (hasattr(page, "isAudioMuted") and page.isAudioMuted())
+                or tab.has_playing_dom_media
+            ):
+                tab.media_controls_active = True
         self._refresh_tab_label(tab)
         if tab in self._pip_windows:
             self._pip_windows[tab].refresh_info()
@@ -5504,8 +6021,19 @@ class ChromiumBrowserWidget(QWidget):
     def _probe_tabs_media_state(self) -> None:
         js = r"""
         (() => {
-          const els = Array.from(document.querySelectorAll("video, audio"));
+          const els = [];
+          const collect = (root) => {
+            if (!root || typeof root.querySelectorAll !== "function") return;
+            try {
+              root.querySelectorAll("video, audio").forEach(el => els.push(el));
+              root.querySelectorAll("*").forEach(el => {
+                if (el.shadowRoot) collect(el.shadowRoot);
+              });
+            } catch (e) {}
+          };
+          collect(document);
           const playing = els.some(el => !el.paused && !el.ended && el.readyState >= 2);
+          const hasMedia = els.some(el => el.readyState >= 1 || Boolean(el.currentSrc || el.src));
           let metaTitle = "";
           try {
             const m = navigator.mediaSession && navigator.mediaSession.metadata;
@@ -5513,7 +6041,7 @@ class ChromiumBrowserWidget(QWidget):
               metaTitle = m.artist ? (m.title + " — " + m.artist) : m.title;
             }
           } catch (e) {}
-          return { playing, metaTitle };
+          return { playing, hasMedia, metaTitle };
         })();
         """
         for tab in list(self._tabs):
@@ -5524,15 +6052,41 @@ class ChromiumBrowserWidget(QWidget):
             if pip_win is not None:
                 pip_win.sync_video_spotlight()
 
-            def _apply_probe(res, t=tab):
+            probe_epoch = tab._media_state_epoch
+
+            def _apply_probe(res, t=tab, epoch=probe_epoch):
                 if not isinstance(res, dict) or t not in self._tabs:
                     return
-                t.has_playing_dom_media = bool(res.get("playing"))
+                if t._media_state_epoch != epoch:
+                    return
+                prev_playing = t.has_playing_dom_media
+                prev_has_media = t.has_dom_media
+                prev_active = t.media_controls_active
+                playing = bool(res.get("playing"))
+                has_media = bool(res.get("hasMedia"))
+                t.has_playing_dom_media = playing
+                t.has_dom_media = has_media
+                if playing:
+                    t.media_controls_active = True
+                    t._pause_grace_until = 0.0
+                elif prev_playing:
+                    t._pause_grace_until = time.monotonic() + 2.5
+                if not playing and not has_media:
+                    t_page = t.view.page() if t.view is not None else None
+                    audible = bool(t_page is not None and hasattr(t_page, "recentlyAudible") and t_page.recentlyAudible())
+                    muted = bool(t_page is not None and hasattr(t_page, "isAudioMuted") and t_page.isAudioMuted())
+                    if not audible and not muted and t.master_volume >= 0.999:
+                        t.media_controls_active = False
                 new_meta = str(res.get("metaTitle") or "").strip()
-                if new_meta != t.media_title:
+                meta_changed = new_meta != t.media_title
+                if meta_changed:
                     t.media_title = new_meta
+                if playing != prev_playing or has_media != prev_has_media or t.media_controls_active != prev_active:
+                    self._refresh_tab_media_controls(t)
                     if t in self._pip_windows:
                         self._pip_windows[t].refresh_info()
+                elif meta_changed and t in self._pip_windows:
+                    self._pip_windows[t].refresh_info()
 
             try:
                 if QWebEngineScript is not None:
@@ -5545,9 +6099,12 @@ class ChromiumBrowserWidget(QWidget):
     def is_tab_playing_media(self, tab: _BrowserTab) -> bool:
         if tab is None or tab.is_newtab or tab.view is None or tab.view.page() is None:
             return False
+        if tab.has_playing_dom_media:
+            return True
+        if time.monotonic() < float(getattr(tab, "_pause_grace_until", 0.0)):
+            return False
         page = tab.view.page()
-        audible = bool(hasattr(page, "recentlyAudible") and page.recentlyAudible())
-        return audible or tab.has_playing_dom_media
+        return bool(hasattr(page, "recentlyAudible") and page.recentlyAudible())
 
     def _pip_host_widget(self) -> QWidget:
         central = self.app.centralWidget() if hasattr(self.app, "centralWidget") else None
@@ -5599,6 +6156,7 @@ class ChromiumBrowserWidget(QWidget):
 
         if self._element_picker is not None and self._element_picker.view is tab.view:
             self._cancel_element_picker()
+        self._hide_tab_volume_hud(tab)
 
         host = self._pip_host_widget()
         if host is None:
@@ -6139,6 +6697,7 @@ class LocalHtmlPreviewWidget(QWidget):
                 _apply_browser_settings(settings)
             self.view = QWebEngineView(self)
             page = QWebEnginePage(self._profile, self.view)
+            browser_privacy.attach_direct_proxy_auth(page)
             self.view.setPage(page)
             layout.addWidget(self.view, 1)
         else:
