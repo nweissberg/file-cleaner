@@ -47,8 +47,8 @@ from PySide6.QtCore import (
     QBuffer, QByteArray, QEvent, QIODevice, QObject, QPoint, QPointF, QProcess, QRect, QRectF, QSize, Qt, QTemporaryDir, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import (
-    QBrush, QColor, QFont, QFontMetrics, QIcon, QImage, QImageReader, QMovie, QPainter, QPen, QPixmap,
-    QSyntaxHighlighter, QTextCharFormat, QTextCursor,
+    QBrush, QColor, QFont, QFontMetrics, QIcon, QImage, QImageReader, QKeySequence, QMovie, QPainter, QPen, QPixmap,
+    QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
 )
 
 # Cap any single decoded image allocation to 64 MB so giant/corrupt images cannot freeze macOS.
@@ -240,6 +240,7 @@ class _ZoomableImageWidget(QWidget):
         super().__init__(parent)
         self.setObjectName("PreviewImageCanvas")
         self.setMinimumSize(40, 40)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.setMouseTracking(True)
         self._pixmap: QPixmap | None = None
         self._movie: QMovie | None = None
@@ -3981,10 +3982,29 @@ class PreviewPanel(QFrame):
         self._heavy_timer.timeout.connect(self._run_pending_heavy_load)
         self._pending_heavy = None
         self._pending_media_tracks = None
+        self._footer_visible = True
 
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._build_ui()
+        self._toggle_footer_shortcut = QShortcut(QKeySequence(Qt.Key.Key_I), self)
+        self._toggle_footer_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._toggle_footer_shortcut.activated.connect(self._on_toggle_footer_shortcut)
         self.stack.currentChanged.connect(self._schedule_workspace_view_restore)
         self.apply_theme()
+
+    def set_footer_visible(self, visible: bool):
+        self._footer_visible = bool(visible)
+        if hasattr(self, "meta_frame"):
+            self.meta_frame.setVisible(self._footer_visible)
+
+    def toggle_footer(self):
+        self.set_footer_visible(not self._footer_visible)
+
+    def _on_toggle_footer_shortcut(self):
+        fw = QApplication.focusWidget()
+        if fw is not None and hasattr(fw, "isReadOnly") and not fw.isReadOnly():
+            return
+        self.toggle_footer()
 
     def _make_btn(self, text, slot, fixed_width=None, icon_name=None, tooltip=None):
         btn = ResponsiveButton(text, icon_name=icon_name, parent=self)
@@ -5273,7 +5293,7 @@ class PreviewPanel(QFrame):
         self._link_info = None
         self._html_preview_path = None
         self.header_title.setText("Preview")
-        self.meta_frame.show()
+        self.meta_frame.setVisible(self._footer_visible)
         self._sync_pip_title()
 
     def _show_loading_skeleton(self, variant: str = "generic", label: str = "Loading preview…", *, delay_ms: int = 0):
@@ -6458,7 +6478,7 @@ class PreviewPanel(QFrame):
         self.md_bar.hide()
         self.html_bar.show()
         self.edit_in_ide_btn.show()
-        self.meta_frame.show()
+        self.meta_frame.setVisible(self._footer_visible)
         self._sync_pip_title()
         self.meta_fields["Kind"].setText("HTML Web Page · Chromium")
         viewer.open_file(path)
